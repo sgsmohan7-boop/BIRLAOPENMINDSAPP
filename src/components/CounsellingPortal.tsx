@@ -65,7 +65,8 @@ import {
   Home,
   Inbox,
   Target,
-  TrendingUp
+  TrendingUp,
+  StickyNote
 } from "lucide-react";
 import AudioMeetingRecorder, {
   isRawTranscriptBoilerplate,
@@ -952,6 +953,11 @@ export default function CounsellingPortal({
   const [confirmAmountPaid, setConfirmAmountPaid] = useState<string>("");
   const [notInterestedEnquiry, setNotInterestedEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [notInterestedReason, setNotInterestedReason] = useState<string>("Opted for another school");
+  const [entranceTestConfirmEnquiry, setEntranceTestConfirmEnquiry] = useState<CounsellingEnquiry | null>(null);
+  const [notepadEnquiry, setNotepadEnquiry] = useState<CounsellingEnquiry | null>(null);
+  const [notepadNewNote, setNotepadNewNote] = useState<string>("");
+  const [notepadPinnedRemarks, setNotepadPinnedRemarks] = useState<string>("");
+  const [notepadMode, setNotepadMode] = useState<"Phone Call" | "WhatsApp" | "In-Person Visit">("Phone Call");
   const [testResultEnquiry, setTestResultEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [testResultDateYmd, setTestResultDateYmd] = useState<string>("");
   const [testResultMarks, setTestResultMarks] = useState<string>("");
@@ -2109,7 +2115,7 @@ export default function CounsellingPortal({
       date: new Date().toLocaleDateString("en-GB").replace(/\//g, "-"),
       studentName: entry.studentName,
       applyingForClass: entry.applyingForClass || "Grade 1",
-      academicYear: "2026-2027",
+      academicYear: entry.academicYear || "2027-2028",
       dateOfBirth: entry.dateOfBirth || "",
       gender: entry.gender || "Male",
       fatherName: entry.fatherName || "",
@@ -2444,7 +2450,7 @@ export default function CounsellingPortal({
       date: dateToday,
       studentName: entry1.studentName,
       applyingForClass: entry1.applyingForClass || "Grade 1",
-      academicYear: "2026-2027",
+      academicYear: entry1.academicYear || "2027-2028",
       dateOfBirth: entry1.dateOfBirth || "",
       gender: entry1.gender || "Male",
       fatherName: sharedFather,
@@ -2494,7 +2500,7 @@ export default function CounsellingPortal({
       date: dateToday,
       studentName: entry2.studentName,
       applyingForClass: entry2.applyingForClass || "LY3 (LKG)",
-      academicYear: "2026-2027",
+      academicYear: entry2.academicYear || entry1.academicYear || "2027-2028",
       dateOfBirth: entry2.dateOfBirth || "",
       gender: entry2.gender || "Female",
       fatherName: sharedFather,
@@ -3280,7 +3286,7 @@ export default function CounsellingPortal({
       date: dateFormatted,
       studentName: "",
       applyingForClass: "Grade 1",
-      academicYear: "2026-2027",
+      academicYear: "2027-2028",
       dateOfBirth: "",
       gender: "Male",
       fatherName: "",
@@ -3453,7 +3459,7 @@ export default function CounsellingPortal({
   };
 
   const editEnquiry = (item: CounsellingEnquiry) => {
-    setFormData({ ...item });
+    setFormData({ ...item, academicYear: item.academicYear || "2026-2027" });
     setSelectedEnquiry(item);
     setActiveView("form");
   };
@@ -3655,6 +3661,7 @@ export default function CounsellingPortal({
       formData.admissionStatus === "Open Enquiry";
     const updated: CounsellingEnquiry = {
       ...formData,
+      academicYear: formData.academicYear || (isNew ? "2027-2028" : "2026-2027"),
       id: nextId,
       enquiryNo: nextEnquiryNo,
       followUpDate: isClosedStatus ? "" : formData.followUpDate,
@@ -4301,6 +4308,10 @@ export default function CounsellingPortal({
       handleQuickNotInterested(item);
       return;
     }
+    if (nextStatus === "Entrance Test Required") {
+      setEntranceTestConfirmEnquiry(item);
+      return;
+    }
     const todayStr = formatDMYFromDate(new Date());
     const updated: CounsellingEnquiry = {
       ...item,
@@ -4312,11 +4323,24 @@ export default function CounsellingPortal({
       updatedAt: todayStr
     };
     onSaveEnquiry(updated);
-    setDeleteToast(
-      nextStatus === "Entrance Test Required"
-        ? `✓ ${item.studentName} moved to Entrance Test — click "Marks / Feedback" after test completes!`
-        : `✓ Updated ${item.studentName} (${item.enquiryNo}) to ${nextStatus}.`
-    );
+    setDeleteToast(`✓ Updated ${item.studentName} (${item.enquiryNo}) to ${nextStatus}.`);
+    setTimeout(() => setDeleteToast(null), 3500);
+  };
+
+  const handleConfirmMoveToEntranceTest = (item: CounsellingEnquiry) => {
+    const todayStr = formatDMYFromDate(new Date());
+    const updated: CounsellingEnquiry = {
+      ...item,
+      admissionStatus: "Entrance Test Required",
+      counsellorObservations: item.counsellorObservations
+        ? `${item.counsellorObservations}\n[${todayStr} Quick Update]: Status changed to Entrance Test Required.`
+        : `[${todayStr} Quick Update]: Status changed to Entrance Test Required.`,
+      updatedAt: todayStr,
+      updatedAtTimestamp: Date.now()
+    };
+    onSaveEnquiry(updated);
+    setEntranceTestConfirmEnquiry(null);
+    setDeleteToast(`✓ ${item.studentName} moved to Entrance Test — click "Marks / Feedback" after test completes!`);
     setTimeout(() => setDeleteToast(null), 3500);
   };
 
@@ -4441,6 +4465,88 @@ export default function CounsellingPortal({
     setRescheduleAmountPaid("");
     setDeleteToast(`📅 Follow-up for ${enquiry.studentName} rescheduled to ${newDateDMY.trim()}!`);
     setTimeout(() => setDeleteToast(null), 3500);
+  };
+
+  const openFollowUpNotepad = (enquiry: CounsellingEnquiry) => {
+    setNotepadEnquiry(enquiry);
+    setNotepadNewNote("");
+    setNotepadPinnedRemarks(enquiry.followUpRemarks || "");
+    setNotepadMode("Phone Call");
+  };
+
+  const handleSaveNotepadNote = (andReschedule = false) => {
+    if (!notepadEnquiry) return;
+    const cleanNewNote = notepadNewNote.trim();
+    const cleanPinned = notepadPinnedRemarks.trim();
+    const prevPinned = (notepadEnquiry.followUpRemarks || "").trim();
+    const pinnedEdited = cleanPinned !== prevPinned;
+
+    if (!cleanNewNote && !pinnedEdited) {
+      setDeleteToast("⚠️ Please type a call note or update Remarks before saving.");
+      setTimeout(() => setDeleteToast(null), 3000);
+      return;
+    }
+
+    const todayStr = formatDMYFromDate(new Date());
+    const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    const newLog: CounsellingFollowUpLog | null = cleanNewNote
+      ? {
+          id: `LOG-${Date.now()}`,
+          timestamp: `${todayStr} ${nowTime}`,
+          mode: notepadMode,
+          counsellorName: activeCounsellor?.name || notepadEnquiry.counsellorName || "Admissions Counsellor",
+          notes: cleanNewNote,
+          nextFollowUpDate: notepadEnquiry.followUpDate || undefined
+        }
+      : null;
+
+    const nextRemarks = pinnedEdited
+      ? cleanPinned
+      : cleanNewNote
+        ? cleanNewNote
+        : prevPinned;
+
+    const updatedLogs = newLog
+      ? [...(notepadEnquiry.followUpLogs || []), newLog]
+      : notepadEnquiry.followUpLogs;
+
+    const observationAppend = cleanNewNote
+      ? `[${todayStr} ${nowTime} ${notepadMode}]: ${cleanNewNote}`
+      : `[${todayStr} Remarks Updated]: ${nextRemarks}`;
+
+    const updated: CounsellingEnquiry = {
+      ...notepadEnquiry,
+      followUpRemarks: nextRemarks,
+      ...(updatedLogs ? { followUpLogs: updatedLogs } : {}),
+      counsellorObservations: notepadEnquiry.counsellorObservations
+        ? `${notepadEnquiry.counsellorObservations}\n${observationAppend}`
+        : observationAppend,
+      updatedAt: todayStr,
+      updatedAtTimestamp: Date.now()
+    };
+
+    onSaveEnquiry(updated);
+    if (inspectingEnquiry && inspectingEnquiry.id === updated.id) {
+      setInspectingEnquiry(updated);
+    }
+    if (selectedEnquiry && selectedEnquiry.id === updated.id) {
+      setSelectedEnquiry(updated);
+    }
+    setNotepadEnquiry(null);
+    setNotepadNewNote("");
+    setNotepadPinnedRemarks("");
+
+    if (andReschedule) {
+      setReschedulingEnquiry(updated);
+      setRescheduleCustomDate(dmyToYmd(getFutureDateDMY(3)));
+      setRescheduleNote(updated.followUpRemarks || "");
+      setRescheduleAmountPaid(updated.amountPaid && updated.amountPaid > 0 ? String(updated.amountPaid) : "");
+      return;
+    }
+
+    setDeleteToast(`📝 Call note saved for ${updated.studentName} (${updated.enquiryNo})!`);
+    setTimeout(() => setDeleteToast(null), 3200);
   };
 
   const handleDirectWhatsAppFollowUp = (enquiry: CounsellingEnquiry) => {
@@ -5665,29 +5771,67 @@ Warm regards,
                               </span>
                             </div>
 
-                            {/* Previous Follow-up Remarks / Amount Paid / Notes if any */}
-                            {(enquiry.followUpRemarks || (enquiry.amountPaid && enquiry.amountPaid > 0) || enquiry.counsellorObservations) && (
-                              <div className="mt-2 p-2 bg-[#FFF6EC] dark:bg-slate-800/60 rounded-lg text-[11px] text-[#4A1C07] dark:text-slate-300 border border-[#F3C89B] dark:border-slate-700/60 space-y-1">
-                                {enquiry.amountPaid && enquiry.amountPaid > 0 ? (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-black text-[10px] border border-emerald-300 dark:border-emerald-800 mr-1.5">
-                                    ₹{enquiry.amountPaid.toLocaleString("en-IN")} Paid
-                                  </span>
-                                ) : null}
-                                <span className="line-clamp-2">
-                                  <span className="font-bold text-[#7F1D1D] dark:text-orange-300 mr-1">Remarks:</span>
-                                  {enquiry.followUpRemarks || enquiry.counsellorObservations}
-                                </span>
-                              </div>
-                            )}
+                            {/* Remarks & Call Notepad Summary (Always visible & 1-click editable) */}
+                            {(() => {
+                              const logs = enquiry.followUpLogs || [];
+                              const latestLog = logs.length > 0 ? logs[logs.length - 1] : null;
+                              const displayRemark = enquiry.followUpRemarks || enquiry.counsellorObservations;
+                              return (
+                                <div className="mt-2 p-2.5 bg-[#FFF6EC] dark:bg-slate-800/60 rounded-lg text-[11px] text-[#4A1C07] dark:text-slate-300 border border-[#F3C89B] dark:border-slate-700/60 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="font-black text-[#7F1D1D] dark:text-orange-300 text-[10px] uppercase tracking-wide">
+                                        Remarks &amp; Call Notes
+                                      </span>
+                                      {logs.length > 0 && (
+                                        <span className="px-1.5 py-0.2 rounded bg-orange-200/70 dark:bg-orange-950 text-[#9A3412] dark:text-orange-300 text-[9px] font-black">
+                                          {logs.length} Note{logs.length !== 1 ? "s" : ""}
+                                        </span>
+                                      )}
+                                      {enquiry.amountPaid && enquiry.amountPaid > 0 ? (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-black text-[9px] border border-emerald-300 dark:border-emerald-800">
+                                          ₹{enquiry.amountPaid.toLocaleString("en-IN")} Paid
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => openFollowUpNotepad(enquiry)}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-slate-700 text-[#9A3412] dark:text-amber-300 border border-[#E5B88B] dark:border-slate-600 text-[10px] font-extrabold transition-all cursor-pointer shrink-0"
+                                      title="Open Call Notepad to view history & edit/add parent response"
+                                    >
+                                      <StickyNote size={11} />
+                                      <span>Edit / Notepad</span>
+                                    </button>
+                                  </div>
+
+                                  {displayRemark ? (
+                                    <p className="line-clamp-2 leading-snug">
+                                      {displayRemark}
+                                    </p>
+                                  ) : (
+                                    <p className="text-[10.5px] italic text-slate-400 dark:text-slate-500">
+                                      No call remarks yet — click Notepad to jot down what parent said.
+                                    </p>
+                                  )}
+
+                                  {latestLog && latestLog.notes !== displayRemark && (
+                                    <div className="pt-1 border-t border-[#F3C89B]/60 dark:border-slate-700 text-[10px] text-[#5C2B10] dark:text-slate-400 line-clamp-1">
+                                      <span className="font-bold">Last Note ({latestLog.timestamp}):</span> {latestLog.notes}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {/* 1-Click Action Buttons Bar */}
                           <div className="pt-2.5 border-t border-[#F1F5F9] dark:border-slate-800 flex items-center justify-between gap-1.5 flex-wrap">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               {/* Direct Dial Call */}
                               <a
                                 href={`tel:${cleanPhone}`}
-                                className="px-3 py-1.5 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#6EE7B7] active:scale-95 rounded-xl text-xs font-bold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                className="px-2.5 py-1.5 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#6EE7B7] active:scale-95 rounded-xl text-xs font-bold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
                                 title={`Call ${enquiry.studentName}'s parent (${enquiry.contactNo})`}
                               >
                                 <Phone size={13} />
@@ -5698,11 +5842,22 @@ Warm regards,
                               <button
                                 type="button"
                                 onClick={() => handleDirectWhatsAppFollowUp(enquiry)}
-                                className="px-3 py-1.5 bg-[#F0FDF4] hover:bg-[#DCFCE7] text-[#166534] border border-[#86EFAC] active:scale-95 rounded-xl text-xs font-bold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                className="px-2.5 py-1.5 bg-[#F0FDF4] hover:bg-[#DCFCE7] text-[#166534] border border-[#86EFAC] active:scale-95 rounded-xl text-xs font-bold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
                                 title="Send pre-filled WhatsApp follow-up greeting"
                               >
                                 <MessageSquare size={13} />
                                 <span>WhatsApp</span>
+                              </button>
+
+                              {/* Quick Call Notepad */}
+                              <button
+                                type="button"
+                                onClick={() => openFollowUpNotepad(enquiry)}
+                                className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700 active:scale-95 rounded-xl text-xs font-extrabold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                title="Record what parent said on call & view past call notes without opening full form"
+                              >
+                                <StickyNote size={13} className="text-amber-700 dark:text-amber-300" />
+                                <span>Notepad{(enquiry.followUpLogs?.length || 0) > 0 ? ` (${enquiry.followUpLogs!.length})` : ""}</span>
                               </button>
 
                               {/* Confirm Admission (Opens 2-Column Remarks + Amount Paid Modal) */}
@@ -5713,7 +5868,7 @@ Warm regards,
                                   setConfirmRemarks(enquiry.followUpRemarks || "");
                                   setConfirmAmountPaid(enquiry.amountPaid && enquiry.amountPaid > 0 ? String(enquiry.amountPaid) : "");
                                 }}
-                                className="px-3 py-1.5 bg-[#C2410C] hover:bg-[#9A3412] active:scale-95 text-white rounded-xl text-xs font-extrabold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                className="px-2.5 py-1.5 bg-[#C2410C] hover:bg-[#9A3412] active:scale-95 text-white rounded-xl text-xs font-extrabold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
                                 title="Enter Remarks & Fee Amount Paid to Confirm Admission"
                               >
                                 <CheckCircle2 size={13} />
@@ -8839,16 +8994,16 @@ Warm regards,
                             Academic Year
                           </label>
                           <select
-                            value={formData.academicYear || "2026-2027"}
+                            value={formData.academicYear || (selectedEnquiry ? "2026-2027" : "2027-2028")}
                             onChange={(e) => setFormData(prev => ({ ...prev, academicYear: e.target.value }))}
                             className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-orange-600 dark:text-orange-400 focus:outline-none focus:ring-2 focus:ring-orange-500 cursor-pointer"
                           >
                             {academicYears.map(yr => (
                               <option key={yr} value={yr}>
-                                {yr === "2026-2027"
-                                  ? "2026-2027 (Current)"
-                                  : yr === "2027-2028"
-                                    ? "2027-2028 (Next Year)"
+                                {yr === "2027-2028"
+                                  ? "2027-2028 (Default)"
+                                  : yr === "2026-2027"
+                                    ? "2026-2027"
                                     : `${yr} (Advance)`}
                               </option>
                             ))}
@@ -9120,16 +9275,16 @@ Warm regards,
                             Academic Year
                           </label>
                           <select
-                            value={siblingFormData.academicYear || "2026-2027"}
+                            value={siblingFormData.academicYear || (selectedEnquiry ? "2026-2027" : "2027-2028")}
                             onChange={(e) => setSiblingFormData(prev => prev ? ({ ...prev, academicYear: e.target.value }) : null)}
                             className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-purple-600 dark:text-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500 cursor-pointer"
                           >
                             {academicYears.map(yr => (
                               <option key={yr} value={yr}>
-                                {yr === "2026-2027"
-                                  ? "2026-2027 (Current)"
-                                  : yr === "2027-2028"
-                                    ? "2027-2028 (Next Year)"
+                                {yr === "2027-2028"
+                                  ? "2027-2028 (Default)"
+                                  : yr === "2026-2027"
+                                    ? "2026-2027"
                                     : `${yr} (Advance)`}
                               </option>
                             ))}
@@ -9758,16 +9913,16 @@ Warm regards,
                         Academic Year <span className="text-red-500">*</span>
                       </label>
                       <select
-                        value={formData.academicYear || "2026-2027"}
+                        value={formData.academicYear || (selectedEnquiry ? "2026-2027" : "2027-2028")}
                         onChange={(e) => setFormData(prev => ({ ...prev, academicYear: e.target.value }))}
                         className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-orange-600 dark:text-orange-400 focus:outline-none focus:ring-2 focus:ring-orange-500 cursor-pointer"
                       >
                         {academicYears.map(yr => (
                           <option key={yr} value={yr}>
-                            {yr === "2026-2027"
-                              ? "2026-2027 (Current Academic Year)"
-                              : yr === "2027-2028"
-                                ? "2027-2028 (Next Year Advance)"
+                            {yr === "2027-2028"
+                              ? "2027-2028 (Default Academic Year)"
+                              : yr === "2026-2027"
+                                ? "2026-2027"
                                 : `${yr} (Future Advance)`}
                           </option>
                         ))}
@@ -12141,10 +12296,30 @@ Warm regards,
               </button>
             </div>
 
-            {/* Current Follow-up details */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs space-y-1 text-slate-600 dark:text-slate-300">
+            {/* Current Follow-up details & Previous Call Notepad History */}
+            <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs space-y-1.5 text-slate-600 dark:text-slate-300">
               <p>Parent: <strong className="text-slate-800 dark:text-slate-100">{reschedulingEnquiry.fatherName || reschedulingEnquiry.motherName || "Parent"}</strong> • 📞 {reschedulingEnquiry.contactNo}</p>
               <p>Current Follow-up: <span className="font-mono font-bold text-orange-600 dark:text-orange-400">{reschedulingEnquiry.followUpDate || "None"}</span></p>
+              {((reschedulingEnquiry.followUpLogs && reschedulingEnquiry.followUpLogs.length > 0) || reschedulingEnquiry.followUpRemarks) && (
+                <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1 max-h-28 overflow-y-auto">
+                  <p className="text-[10px] font-black uppercase text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                    <StickyNote size={11} />
+                    <span>Previous Call Notes (Parent History):</span>
+                  </p>
+                  {reschedulingEnquiry.followUpLogs && reschedulingEnquiry.followUpLogs.length > 0 ? (
+                    [...reschedulingEnquiry.followUpLogs].reverse().slice(0, 4).map(log => (
+                      <div key={log.id} className="text-[11px] bg-white dark:bg-slate-900/70 px-2 py-1 rounded border border-slate-200 dark:border-slate-700">
+                        <span className="font-mono text-[9.5px] text-slate-400 mr-1.5">[{log.timestamp}]</span>
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">{log.notes}</span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-[11px] text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900/70 px-2 py-1 rounded border border-slate-200 dark:border-slate-700">
+                      {reschedulingEnquiry.followUpRemarks}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Quick Preset Buttons */}
@@ -12452,6 +12627,227 @@ Warm regards,
               >
                 <XCircle size={14} />
                 <span>Confirm Not Interested</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: PARENT CALL NOTEPAD (INLINE REMARKS + DATED CALL LOG HISTORY) */}
+      {notepadEnquiry && (
+        <div className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border-2 border-amber-200 dark:border-amber-900/60 rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300 flex items-center justify-center font-bold">
+                  <StickyNote size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white">
+                    Parent Call Notepad &amp; Remarks
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {notepadEnquiry.studentName} (#{notepadEnquiry.enquiryNo}) • Class {notepadEnquiry.applyingForClass} • 📞 {notepadEnquiry.contactNo}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotepadEnquiry(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Section 1: Previous Call History */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-black uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                  <History size={13} className="text-amber-600" />
+                  <span>Previous Call Notes ({notepadEnquiry.followUpLogs?.length || 0})</span>
+                </label>
+                <span className="text-[10px] font-semibold text-slate-400">
+                  Target Date: {notepadEnquiry.followUpDate || "Not set"}
+                </span>
+              </div>
+              <div className="max-h-40 overflow-y-auto space-y-1.5 p-2.5 bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-700">
+                {notepadEnquiry.followUpLogs && notepadEnquiry.followUpLogs.length > 0 ? (
+                  [...notepadEnquiry.followUpLogs].reverse().map(log => (
+                    <div key={log.id} className="p-2 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-700 text-xs space-y-0.5">
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                        <span className="font-mono font-bold text-amber-700 dark:text-amber-400">
+                          {log.timestamp} • {log.mode}
+                        </span>
+                        <span className="font-semibold">{log.counsellorName}</span>
+                      </div>
+                      <p className="text-slate-800 dark:text-slate-100 font-semibold leading-snug">
+                        {log.notes}
+                      </p>
+                    </div>
+                  ))
+                ) : notepadEnquiry.counsellorObservations || notepadEnquiry.followUpRemarks ? (
+                  <div className="p-2 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 whitespace-pre-line">
+                    {notepadEnquiry.followUpRemarks || notepadEnquiry.counsellorObservations}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 italic text-center py-2">
+                    No previous call notes yet. Write what the parent said below!
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Section 2: Add New Call Note */}
+            <div className="space-y-2 p-3.5 bg-amber-50/70 dark:bg-amber-950/20 rounded-2xl border border-amber-200 dark:border-amber-800/50">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="text-xs font-black text-slate-800 dark:text-slate-100">
+                  Add Today&apos;s Call Note (Auto-stamped):
+                </label>
+                <div className="flex items-center gap-1">
+                  {(["Phone Call", "WhatsApp", "In-Person Visit"] as const).map(m => (
+                    <button
+                      type="button"
+                      key={m}
+                      onClick={() => setNotepadMode(m)}
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                        notepadMode === m
+                          ? "bg-amber-600 text-white border-amber-600"
+                          : "bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  "Will confirm after discussing with family",
+                  "Requested callback tomorrow",
+                  "Planning campus visit this week",
+                  "Asking for fee structure / discount",
+                  "Call not answered / Busy"
+                ].map(chip => (
+                  <button
+                    type="button"
+                    key={chip}
+                    onClick={() =>
+                      setNotepadNewNote(prev => (prev.trim() ? `${prev.trim()} • ${chip}` : chip))
+                    }
+                    className="px-2 py-0.5 bg-white dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-900 dark:text-amber-200 border border-amber-300/80 dark:border-amber-700 rounded-lg text-[10px] font-bold transition-all cursor-pointer"
+                  >
+                    + {chip}
+                  </button>
+                ))}
+              </div>
+
+              <textarea
+                rows={3}
+                value={notepadNewNote}
+                onChange={(e) => setNotepadNewNote(e.target.value)}
+                placeholder="Type what the parent said on this call (e.g., Father is out of station, will visit Saturday morning)..."
+                className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            {/* Section 3: Direct Card Remarks Editor */}
+            <div className="space-y-1">
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                Card Summary Remarks (Quick Edit):
+              </label>
+              <input
+                type="text"
+                value={notepadPinnedRemarks}
+                onChange={(e) => setNotepadPinnedRemarks(e.target.value)}
+                placeholder="Short summary shown on the follow-up card..."
+                className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            {/* Footer Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setNotepadEnquiry(null)}
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                Cancel
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSaveNotepadNote(false)}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-black shadow-sm transition-all cursor-pointer flex items-center gap-1.5"
+                >
+                  <Check size={14} />
+                  <span>Save Note</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveNotepadNote(true)}
+                  className="px-4 py-2 bg-[#C2410C] hover:bg-[#9A3412] text-white rounded-xl text-xs font-black shadow-sm transition-all cursor-pointer flex items-center gap-1.5"
+                >
+                  <Clock size={14} />
+                  <span>Save &amp; Reschedule</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRM ENTRANCE TEST REQUIRED */}
+      {entranceTestConfirmEnquiry && (
+        <div className="fixed inset-0 z-[110] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border-2 border-purple-200 dark:border-purple-900/60 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-purple-100 dark:bg-purple-950/80 text-purple-600 dark:text-purple-300 flex items-center justify-center font-bold">
+                  <GraduationCap size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white">
+                    Are you sure?
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {entranceTestConfirmEnquiry.studentName} ({entranceTestConfirmEnquiry.enquiryNo}) • {entranceTestConfirmEnquiry.applyingForClass}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEntranceTestConfirmEnquiry(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200/80 dark:border-purple-800/50 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+              Move <span className="font-black text-purple-700 dark:text-purple-300">{entranceTestConfirmEnquiry.studentName}</span> to{" "}
+              <span className="font-black text-purple-700 dark:text-purple-300">Entrance Test Required</span>?
+              <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                Click Yes to move this enquiry to the Entrance Test list, or No to keep it as {entranceTestConfirmEnquiry.admissionStatus || "Open Enquiry"}.
+              </span>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setEntranceTestConfirmEnquiry(null)}
+                className="px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-black transition-all cursor-pointer"
+              >
+                No
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmMoveToEntranceTest(entranceTestConfirmEnquiry)}
+                className="px-5 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-black shadow-md transition-all cursor-pointer flex items-center gap-1.5"
+              >
+                <GraduationCap size={14} />
+                <span>Yes, Move to Entrance Test</span>
               </button>
             </div>
           </div>
