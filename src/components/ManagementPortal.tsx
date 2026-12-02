@@ -73,6 +73,14 @@ import ManagementAudioDesk from "./ManagementAudioDesk";
 import ManagementAdmissionDesk from "./ManagementAdmissionDesk";
 import { isFirebaseConfigured, saveDocument, deleteDocument, syncCollection } from "../utils/firebase";
 import { DismissedLeadsModal } from "./DismissedLeadsModal";
+import jsPDF from "jspdf";
+import autoTable from "jspdf-autotable";
+import {
+  loadSavedAcademicYears,
+  mergeAcademicYearsList,
+  shortYearLabel,
+  subscribeAdmissionTargets
+} from "../utils/admissionTargets";
 
 
 interface ManagementPortalProps {
@@ -126,6 +134,13 @@ export default function ManagementPortal({
   const [selectedClassForDetails, setSelectedClassForDetails] = useState<string | null>(null);
   const [confirmedAuditFilter, setConfirmedAuditFilter] = useState<"all" | "with_amount" | "needs_check" | "verified" | "flagged">("all");
   const [isConfirmedAuditOpen, setIsConfirmedAuditOpen] = useState<boolean>(true);
+  const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>("ALL");
+  const [academicYears, setAcademicYears] = useState<string[]>(() => {
+    const enqYears = (Array.isArray(enquiries) ? enquiries : [])
+      .map(e => (e?.academicYear || "").trim())
+      .filter(Boolean);
+    return loadSavedAcademicYears(enqYears);
+  });
 
   // Local accounts state initialized from props or storage
   const [localManagementAccounts, setLocalManagementAccounts] = useState<ManagementAccount[]>(() => {
@@ -813,6 +828,97 @@ export default function ManagementPortal({
     });
   }, [enquiries]);
 
+  const resolveEnquiryAcademicYear = (enq: CounsellingEnquiry): string => {
+    const raw = (enq?.academicYear || "").trim();
+    if (raw) {
+      if (raw.includes("2029") || raw.includes("29-30")) return "2029-2030";
+      if (raw.includes("2028") || raw.includes("28-29")) return "2028-2029";
+      if (raw.includes("2027") || raw.includes("27-28")) return "2027-2028";
+      if (raw.includes("2026") || raw.includes("26-27")) return "2026-2027";
+      return raw;
+    }
+    const rawNo = (enq?.enquiryNo || enq?.id || "").toUpperCase();
+    if (rawNo.includes("2029") || rawNo.includes("29-30")) return "2029-2030";
+    if (rawNo.includes("2028") || rawNo.includes("28-29")) return "2028-2029";
+    if (rawNo.includes("2027") || rawNo.includes("27-28")) return "2027-2028";
+    return "2026-2027";
+  };
+
+  useEffect(() => {
+    const enqYears = safeEnquiries.map(resolveEnquiryAcademicYear);
+    setAcademicYears(prev => mergeAcademicYearsList(prev, enqYears));
+  }, [safeEnquiries]);
+
+  useEffect(() => {
+    const unsub = subscribeAdmissionTargets((_byYear, meta) => {
+      if (meta?.academicYears && meta.academicYears.length > 0) {
+        setAcademicYears(prev => mergeAcademicYearsList(prev, meta.academicYears));
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const academicYearSummary = useMemo(() => {
+    const map: Record<string, { year: string; shortLabel: string; totalLeads: number; confirmed: number; conversionRate: number; confirmedAmount: number }> = {};
+    academicYears.forEach(yr => {
+      map[yr] = {
+        year: yr,
+        shortLabel: shortYearLabel(yr),
+        totalLeads: 0,
+        confirmed: 0,
+        conversionRate: 0,
+        confirmedAmount: 0
+      };
+    });
+    let allLeads = 0;
+    let allConfirmed = 0;
+    let allAmount = 0;
+
+    safeEnquiries.forEach(e => {
+      const yr = resolveEnquiryAcademicYear(e);
+      if (!map[yr]) {
+        map[yr] = {
+          year: yr,
+          shortLabel: shortYearLabel(yr),
+          totalLeads: 0,
+          confirmed: 0,
+          conversionRate: 0,
+          confirmedAmount: 0
+        };
+      }
+      map[yr].totalLeads += 1;
+      allLeads += 1;
+      if (e.admissionStatus === "Admission Confirmed") {
+        map[yr].confirmed += 1;
+        allConfirmed += 1;
+        const amt = Number(e.amountPaid || 0) > 0 ? Number(e.amountPaid) : 0;
+        map[yr].confirmedAmount += amt;
+        allAmount += amt;
+      }
+    });
+
+    Object.values(map).forEach(entry => {
+      entry.conversionRate = entry.totalLeads > 0 ? Math.round((entry.confirmed / entry.totalLeads) * 100) : 0;
+    });
+
+    return {
+      byYear: map,
+      all: {
+        year: "ALL",
+        shortLabel: "All Years",
+        totalLeads: allLeads,
+        confirmed: allConfirmed,
+        conversionRate: allLeads > 0 ? Math.round((allConfirmed / allLeads) * 100) : 0,
+        confirmedAmount: allAmount
+      }
+    };
+  }, [safeEnquiries, academicYears]);
+
+  const yearFilteredEnquiries = useMemo(() => {
+    if (selectedAcademicYear === "ALL") return safeEnquiries;
+    return safeEnquiries.filter(e => resolveEnquiryAcademicYear(e) === selectedAcademicYear);
+  }, [safeEnquiries, selectedAcademicYear]);
+
   // KPI Metric Cards Date-Wise Drill-Down State for Executive Management
   type MetricCardType = "total" | "open" | "entrance" | "followup" | "confirmed" | "notInterested";
   const [selectedMetricCard, setSelectedMetricCard] = useState<MetricCardType | null>(null);
@@ -826,19 +932,19 @@ export default function ManagementPortal({
 
   // Admissions Metric Statistics (100% mutually exclusive buckets summing to total)
   const admissionStats = useMemo(() => {
-    const total = safeEnquiries.length;
-    const confirmedList = safeEnquiries.filter(e => e.admissionStatus === "Admission Confirmed");
+    const total = yearFilteredEnquiries.length;
+    const confirmedList = yearFilteredEnquiries.filter(e => e.admissionStatus === "Admission Confirmed");
     const confirmed = confirmedList.length;
     const confirmedWithAmount = confirmedList.filter(e => Number(e.amountPaid || 0) > 0).length;
     const confirmedZeroAmount = confirmed - confirmedWithAmount;
     const confirmedVerified = confirmedList.filter(e => e.managementVerification === "verified").length;
     const confirmedFlagged = confirmedList.filter(e => e.managementVerification === "flagged").length;
     const totalConfirmedFeeAmount = confirmedList.reduce((sum, e) => sum + (Number(e.amountPaid) > 0 ? Number(e.amountPaid) : 0), 0);
-    const applicationTaken = safeEnquiries.filter(e => e.admissionStatus === "Application Taken").length;
-    const testRequired = safeEnquiries.filter(e => e.admissionStatus === "Entrance Test Required").length;
-    const followUp = safeEnquiries.filter(e => e.admissionStatus === "Follow-up Required" || e.admissionStatus === "Interested").length;
-    const notInterested = safeEnquiries.filter(e => e.admissionStatus === "Not Interested").length;
-    const openLeads = safeEnquiries.filter(
+    const applicationTaken = yearFilteredEnquiries.filter(e => e.admissionStatus === "Application Taken").length;
+    const testRequired = yearFilteredEnquiries.filter(e => e.admissionStatus === "Entrance Test Required").length;
+    const followUp = yearFilteredEnquiries.filter(e => e.admissionStatus === "Follow-up Required" || e.admissionStatus === "Interested").length;
+    const notInterested = yearFilteredEnquiries.filter(e => e.admissionStatus === "Not Interested").length;
+    const openLeads = yearFilteredEnquiries.filter(
       e =>
         e.admissionStatus !== "Admission Confirmed" &&
         e.admissionStatus !== "Not Interested" &&
@@ -861,10 +967,10 @@ export default function ManagementPortal({
       followUp,
       notInterested
     };
-  }, [safeEnquiries]);
+  }, [yearFilteredEnquiries]);
 
   const confirmedAdmissionsAuditList = useMemo(() => {
-    const confirmed = safeEnquiries.filter(e => e.admissionStatus === "Admission Confirmed");
+    const confirmed = yearFilteredEnquiries.filter(e => e.admissionStatus === "Admission Confirmed");
     return confirmed.filter(e => {
       const amt = Number(e.amountPaid || 0);
       if (confirmedAuditFilter === "with_amount") return amt > 0;
@@ -873,7 +979,7 @@ export default function ManagementPortal({
       if (confirmedAuditFilter === "flagged") return e.managementVerification === "flagged" || amt <= 0;
       return true;
     });
-  }, [safeEnquiries, confirmedAuditFilter]);
+  }, [yearFilteredEnquiries, confirmedAuditFilter]);
 
   const handleManagementVerifyConfirm = (enquiry: CounsellingEnquiry, action: "verified" | "flagged" | "revert") => {
     const nowLabel = new Date().toLocaleDateString("en-IN") + " " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -1038,7 +1144,7 @@ export default function ManagementPortal({
   // Base enquiries filtered by selected metric card in Management
   const metricBaseEnquiries = useMemo(() => {
     if (!selectedMetricCard) return [];
-    let base = safeEnquiries;
+    let base = yearFilteredEnquiries;
     if (metricAdminCounsellor !== "ALL") {
       base = base.filter(e => 
         e.counsellorId === metricAdminCounsellor || 
@@ -1070,7 +1176,7 @@ export default function ManagementPortal({
       default:
         return base;
     }
-  }, [safeEnquiries, selectedMetricCard, metricAdminCounsellor]);
+  }, [yearFilteredEnquiries, selectedMetricCard, metricAdminCounsellor]);
 
   // Filtered enquiries inside drill-down according to date presets / pickers / search
   const filteredMetricEnquiries = useMemo(() => {
@@ -1135,9 +1241,9 @@ export default function ManagementPortal({
   };
 
   // Executive High-Level KPI Calculations
-  const totalEnquiries = safeEnquiries.length;
-  const confirmedAdmissions = safeEnquiries.filter(e => e.admissionStatus === "Admission Confirmed").length;
-  const inProgressEnquiries = safeEnquiries.filter(e => e.admissionStatus === "Follow-up Required" || e.admissionStatus === "Application Taken" || e.admissionStatus === "Interested").length;
+  const totalEnquiries = yearFilteredEnquiries.length;
+  const confirmedAdmissions = yearFilteredEnquiries.filter(e => e.admissionStatus === "Admission Confirmed").length;
+  const inProgressEnquiries = yearFilteredEnquiries.filter(e => e.admissionStatus === "Follow-up Required" || e.admissionStatus === "Application Taken" || e.admissionStatus === "Interested").length;
   const conversionRate = totalEnquiries > 0 ? Math.round((confirmedAdmissions / totalEnquiries) * 100) : 0;
 
   // Audio Recordings Metrics (Comprehensive check covering local base64, R2, Drive, audio storage keys, and meeting minutes)
@@ -1156,7 +1262,7 @@ export default function ManagementPortal({
     (e as any).hasAudio
   );
 
-  const recordingsWithAudio = safeEnquiries.filter(isAudioEnquiry);
+  const recordingsWithAudio = yearFilteredEnquiries.filter(isAudioEnquiry);
   const reviewedAudios = recordingsWithAudio.filter(e => e.audioRecording?.reviewStatus === "Reviewed - Approved");
   const pendingAudios = recordingsWithAudio.filter(e => !e.audioRecording?.reviewStatus || e.audioRecording.reviewStatus === "Pending");
   
@@ -1166,9 +1272,9 @@ export default function ManagementPortal({
     ? (ratedAudios.reduce((acc, curr) => acc + (curr.audioRecording?.qualityRating || 0), 0) / ratedAudios.length).toFixed(1)
     : "4.8";
 
-  // Counsellor Performance Leaderboard Data (Preserves former & deleted accounts!)
+  // Counsellor Performance Leaderboard Data (Preserves former & deleted accounts + Year-Wise Breakdown!)
   const counsellorLeaderboard = useMemo(() => {
-    // Unique list of counsellor IDs from accounts or enquiries
+    type YearStat = { totalLeads: number; confirmed: number; amount: number };
     const counsellorMap: { [id: string]: {
       id: string;
       name: string;
@@ -1182,8 +1288,17 @@ export default function ManagementPortal({
       auditedSessions: number;
       totalStars: number;
       ratedCount: number;
+      byYear: Record<string, YearStat>;
       isArchived?: boolean;
     } } = {};
+
+    const createEmptyByYear = () => {
+      const rec: Record<string, YearStat> = {};
+      academicYears.forEach(yr => {
+        rec[yr] = { totalLeads: 0, confirmed: 0, amount: 0 };
+      });
+      return rec;
+    };
 
     // Seed from active counsellor accounts (excluding obsolete duplicates like R SOWJANYA)
     const cleanedAccounts = cleanAndNormalizeCounsellorAccounts(localCounsellorAccounts);
@@ -1202,11 +1317,12 @@ export default function ManagementPortal({
         auditedSessions: 0,
         totalStars: 0,
         ratedCount: 0,
+        byYear: createEmptyByYear(),
         isArchived: false
       };
     });
 
-    // Populate from safeEnquiries, automatically normalizing 'R SOWJANYA' into 'sowjanya' (COUNSELLOR-03)
+    // Populate year-by-year breakdown from all safeEnquiries + scoped metrics from yearFilteredEnquiries
     safeEnquiries.forEach(enq => {
       const norm = normalizeCounsellorIdentity(enq.counsellorName, enq.counsellorId);
       const cid = norm.id;
@@ -1224,9 +1340,25 @@ export default function ManagementPortal({
           auditedSessions: 0,
           totalStars: 0,
           ratedCount: 0,
+          byYear: createEmptyByYear(),
           isArchived: true
         };
       }
+
+      const yr = resolveEnquiryAcademicYear(enq);
+      if (!counsellorMap[cid].byYear[yr]) {
+        counsellorMap[cid].byYear[yr] = { totalLeads: 0, confirmed: 0, amount: 0 };
+      }
+      counsellorMap[cid].byYear[yr].totalLeads += 1;
+      if (enq.admissionStatus === "Admission Confirmed") {
+        counsellorMap[cid].byYear[yr].confirmed += 1;
+        if (Number(enq.amountPaid || 0) > 0) {
+          counsellorMap[cid].byYear[yr].amount += Number(enq.amountPaid);
+        }
+      }
+
+      const inSelectedYear = selectedAcademicYear === "ALL" || yr === selectedAcademicYear;
+      if (!inSelectedYear) return;
 
       counsellorMap[cid].totalLeads += 1;
       if (enq.admissionStatus === "Admission Confirmed") {
@@ -1261,36 +1393,298 @@ export default function ManagementPortal({
         convRate,
         avgStars: cAvgStars
       };
-    }).sort((a, b) => b.confirmed - a.confirmed || b.convRate - a.convRate);
-  }, [safeEnquiries, localCounsellorAccounts]);
+    }).sort((a, b) => b.confirmed - a.confirmed || b.totalLeads - a.totalLeads || b.convRate - a.convRate);
+  }, [safeEnquiries, localCounsellorAccounts, selectedAcademicYear, academicYears]);
+
+  const leaderboardTotals = useMemo(() => {
+    const byYear: Record<string, { totalLeads: number; confirmed: number; amount: number }> = {};
+    academicYears.forEach(yr => {
+      byYear[yr] = { totalLeads: 0, confirmed: 0, amount: 0 };
+    });
+    let totalLeads = 0;
+    let confirmed = 0;
+    let confirmedAmountTotal = 0;
+    let audioSessions = 0;
+
+    counsellorLeaderboard.forEach(c => {
+      totalLeads += c.totalLeads;
+      confirmed += c.confirmed;
+      confirmedAmountTotal += c.confirmedAmountTotal;
+      audioSessions += c.audioSessions;
+      Object.entries(c.byYear).forEach(([yr, st]) => {
+        if (!byYear[yr]) byYear[yr] = { totalLeads: 0, confirmed: 0, amount: 0 };
+        byYear[yr].totalLeads += st.totalLeads;
+        byYear[yr].confirmed += st.confirmed;
+        byYear[yr].amount += st.amount;
+      });
+    });
+
+    return {
+      totalLeads,
+      confirmed,
+      confirmedAmountTotal,
+      audioSessions,
+      convRate: totalLeads > 0 ? Math.round((confirmed / totalLeads) * 100) : 0,
+      byYear
+    };
+  }, [counsellorLeaderboard, academicYears]);
+
+  const comparisonAcademicYears = useMemo(() => {
+    return academicYears.filter(yr => {
+      const st = academicYearSummary.byYear[yr];
+      return yr === "2026-2027" || yr === "2027-2028" || (st && st.totalLeads > 0);
+    });
+  }, [academicYears, academicYearSummary]);
+
+  const handleExportCounsellorReportCSV = () => {
+    const headers = [
+      "Rank",
+      "Counsellor Name",
+      "Staff ID",
+      `Scope (${selectedAcademicYear === "ALL" ? "All Years" : selectedAcademicYear}) Leads`,
+      `Scope Confirmed Admissions`,
+      "Conversion Rate (%)",
+      "Fee Collected (INR)",
+      ...comparisonAcademicYears.flatMap(yr => [
+        `AY ${yr} Enquiries`,
+        `AY ${yr} Confirmed Admissions`,
+        `AY ${yr} Fee Collected (INR)`
+      ]),
+      "Audio Sessions",
+      "Quality Rating"
+    ];
+
+    const rows = counsellorLeaderboard.map((c, idx) => [
+      idx + 1,
+      `"${c.name}"`,
+      `"${c.id}"`,
+      c.totalLeads,
+      c.confirmed,
+      `${c.convRate}%`,
+      c.confirmedAmountTotal,
+      ...comparisonAcademicYears.flatMap(yr => {
+        const yst = c.byYear[yr] || { totalLeads: 0, confirmed: 0, amount: 0 };
+        return [yst.totalLeads, yst.confirmed, yst.amount];
+      }),
+      c.audioSessions,
+      c.avgStars
+    ]);
+
+    rows.push([
+      "\"TOTAL\"",
+      `"All Counsellors (${counsellorLeaderboard.length})"`,
+      "\"\"",
+      leaderboardTotals.totalLeads,
+      leaderboardTotals.confirmed,
+      `${leaderboardTotals.convRate}%`,
+      leaderboardTotals.confirmedAmountTotal,
+      ...comparisonAcademicYears.flatMap(yr => {
+        const yst = leaderboardTotals.byYear[yr] || { totalLeads: 0, confirmed: 0, amount: 0 };
+        return [yst.totalLeads, yst.confirmed, yst.amount];
+      }),
+      leaderboardTotals.audioSessions,
+      "\"\""
+    ] as any);
+
+    const csv = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(r => r.join(","))].join("\n");
+    const link = document.createElement("a");
+    link.setAttribute("href", encodeURI(csv));
+    const yrTag = selectedAcademicYear === "ALL" ? "All_Years" : selectedAcademicYear;
+    link.setAttribute("download", `BOMIS_Counsellor_Admission_Report_${yrTag}_${new Date().toISOString().slice(0, 10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleExportCounsellorReportPDF = () => {
+    const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+    const nowStr = new Date().toLocaleDateString("en-GB");
+    const timeStr = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+    const scopeLabel = selectedAcademicYear === "ALL" ? "All Academic Years (Year-Wise Comparison)" : `Academic Year ${selectedAcademicYear}`;
+
+    pdf.setFillColor(30, 27, 75);
+    pdf.rect(0, 0, 297, 26, "F");
+
+    pdf.setTextColor(255, 255, 255);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(13);
+    pdf.text("BIRLA OPEN MINDS INTERNATIONAL SCHOOL", 14, 11);
+
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(9.5);
+    pdf.text(`Super Admin — Counsellor Academic Year Admission Report (${scopeLabel})`, 14, 18.5);
+
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(203, 213, 225);
+    pdf.text(`Generated: ${nowStr} ${timeStr}`, 283, 11, { align: "right" });
+    pdf.text(`Reviewed By: ${userEmail} (${userRole})`, 283, 18.5, { align: "right" });
+
+    let cursorY = 33;
+    const summaryCards = [
+      ...comparisonAcademicYears.map(yr => {
+        const s = academicYearSummary.byYear[yr] || { totalLeads: 0, confirmed: 0, conversionRate: 0, confirmedAmount: 0 };
+        return {
+          title: `AY ${yr} TOTAL`,
+          val: `${s.confirmed} Confirmed`,
+          sub: `${s.totalLeads} Leads · ${s.conversionRate}% · Rs.${s.confirmedAmount.toLocaleString("en-IN")}`
+        };
+      }),
+      {
+        title: selectedAcademicYear === "ALL" ? "COMBINED ALL YEARS" : `SELECTED (${selectedAcademicYear})`,
+        val: `${leaderboardTotals.confirmed} Confirmed`,
+        sub: `${leaderboardTotals.totalLeads} Leads · ${leaderboardTotals.convRate}% Conv.`
+      }
+    ];
+
+    const cardCount = Math.max(1, summaryCards.length);
+    const gap = 4;
+    const cardW = (269 - gap * (cardCount - 1)) / cardCount;
+    summaryCards.forEach((c, idx) => {
+      const x = 14 + idx * (cardW + gap);
+      pdf.setFillColor(248, 250, 252);
+      pdf.setDrawColor(203, 213, 225);
+      pdf.roundedRect(x, cursorY, cardW, 17, 2, 2, "FD");
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(7.5);
+      pdf.setTextColor(79, 70, 229);
+      pdf.text(c.title, x + 3, cursorY + 5);
+      pdf.setFontSize(11);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(c.val, x + 3, cursorY + 10.5);
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(7);
+      pdf.setTextColor(100, 116, 139);
+      pdf.text(c.sub, x + 3, cursorY + 14.8);
+    });
+
+    cursorY += 23;
+
+    const headRow = [
+      "#",
+      "Counsellor",
+      "Staff ID",
+      ...(selectedAcademicYear === "ALL"
+        ? comparisonAcademicYears.map(yr => `AY ${shortYearLabel(yr)}\n(Conf / Leads)`)
+        : []),
+      selectedAcademicYear === "ALL" ? "Total Leads" : `${shortYearLabel(selectedAcademicYear)} Leads`,
+      selectedAcademicYear === "ALL" ? "Total Conf." : `${shortYearLabel(selectedAcademicYear)} Conf.`,
+      "Conv. %",
+      "Fee Collected (INR)",
+      "Audits"
+    ];
+
+    const bodyRows = counsellorLeaderboard.map((c, idx) => [
+      String(idx + 1),
+      c.name,
+      c.id,
+      ...(selectedAcademicYear === "ALL"
+        ? comparisonAcademicYears.map(yr => {
+            const st = c.byYear[yr] || { totalLeads: 0, confirmed: 0 };
+            return `${st.confirmed} / ${st.totalLeads}`;
+          })
+        : []),
+      String(c.totalLeads),
+      String(c.confirmed),
+      `${c.convRate}%`,
+      `Rs. ${c.confirmedAmountTotal.toLocaleString("en-IN")}`,
+      `${c.audioSessions} (${c.avgStars}*)`
+    ]);
+
+    const footRow = [
+      "",
+      "TOTAL SCHOOL",
+      `${counsellorLeaderboard.length} Staff`,
+      ...(selectedAcademicYear === "ALL"
+        ? comparisonAcademicYears.map(yr => {
+            const st = leaderboardTotals.byYear[yr] || { totalLeads: 0, confirmed: 0 };
+            return `${st.confirmed} / ${st.totalLeads}`;
+          })
+        : []),
+      String(leaderboardTotals.totalLeads),
+      String(leaderboardTotals.confirmed),
+      `${leaderboardTotals.convRate}%`,
+      `Rs. ${leaderboardTotals.confirmedAmountTotal.toLocaleString("en-IN")}`,
+      String(leaderboardTotals.audioSessions)
+    ];
+
+    autoTable(pdf, {
+      head: [headRow],
+      body: bodyRows,
+      foot: [footRow],
+      startY: cursorY,
+      theme: "grid",
+      styles: {
+        fontSize: 8.5,
+        cellPadding: 2.5,
+        textColor: [30, 41, 59],
+        lineColor: [226, 232, 240],
+        lineWidth: 0.2,
+        halign: "center",
+        valign: "middle"
+      },
+      headStyles: {
+        fillColor: [30, 27, 75],
+        textColor: [255, 255, 255],
+        fontStyle: "bold",
+        fontSize: 8
+      },
+      footStyles: {
+        fillColor: [238, 242, 255],
+        textColor: [30, 27, 75],
+        fontStyle: "bold",
+        fontSize: 8.5
+      },
+      columnStyles: {
+        0: { cellWidth: 10 },
+        1: { halign: "left", fontStyle: "bold" }
+      }
+    });
+
+    const yrTag = selectedAcademicYear === "ALL" ? "All_Years" : selectedAcademicYear;
+    pdf.save(`BOMIS_Counsellor_Year_Report_${yrTag}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  };
 
   // Export Executive Summary TXT
   const handleExportExecutiveReport = () => {
+    const yearBreakLines = comparisonAcademicYears.map(yr => {
+      const s = academicYearSummary.byYear[yr] || { totalLeads: 0, confirmed: 0, conversionRate: 0, confirmedAmount: 0 };
+      return `• AY ${yr} : ${s.confirmed} Confirmed Admissions / ${s.totalLeads} Total Enquiries (${s.conversionRate}% conv. | ₹${s.confirmedAmount.toLocaleString("en-IN")})`;
+    }).join("\n");
+
     const reportText = `================================================================================
 BIRLA OPEN MINDS INTERNATIONAL SCHOOL
 EXECUTIVE MANAGEMENT ADMISSIONS & QUALITY AUDIT REPORT
 ================================================================================
 Report Generated Date : ${new Date().toLocaleString()}
 Executive Reviewer    : ${userEmail} (${userRole})
-Academic Year         : 2026-2027
+Academic Year Scope   : ${selectedAcademicYear === "ALL" ? "All Academic Years Combined" : selectedAcademicYear}
 --------------------------------------------------------------------------------
 
-[1. EXECUTIVE HIGH-LEVEL ADMISSIONS KPI]
+[1. ACADEMIC YEAR-WISE TOTAL ADMISSIONS SUMMARY]
+${yearBreakLines}
+
+[2. SELECTED SCOPE HIGH-LEVEL ADMISSIONS KPI]
 • Total Parent Enquiries Logged : ${totalEnquiries}
 • Confirmed Admissions Closed   : ${confirmedAdmissions}
 • In-Progress / Follow-up Leads : ${inProgressEnquiries}
-• Overall Conversion Ratio       : ${conversionRate}%
+• Overall Conversion Ratio      : ${conversionRate}%
 
-[2. VOICE RECORDING QUALITY AUDIT SUMMARY]
+[3. VOICE RECORDING QUALITY AUDIT SUMMARY]
 • Total Counselling Audio Files : ${recordingsWithAudio.length}
 • Executive Audited & Approved  : ${reviewedAudios.length}
 • Pending Management Review     : ${pendingAudios.length}
 • Average Counsellor Star Rating: ${avgRating} / 5.0 Stars
 
-[3. COUNSELLOR PERFORMANCE LEADERBOARD]
-${counsellorLeaderboard.map((c, i) => `#${i + 1} ${c.name} (${c.id})
-   - Total Leads: ${c.totalLeads} | Confirmed: ${c.confirmed} | Conversion: ${c.convRate}%
-   - Audio Sessions: ${c.audioSessions} | Quality Stars: ${c.avgStars} / 5.0`).join("\n\n")}
+[4. COUNSELLOR PERFORMANCE LEADERBOARD]
+${counsellorLeaderboard.map((c, i) => {
+  const perYear = comparisonAcademicYears
+    .map(yr => `AY ${shortYearLabel(yr)}: ${c.byYear[yr]?.confirmed || 0}/${c.byYear[yr]?.totalLeads || 0}`)
+    .join(" | ");
+  return `#${i + 1} ${c.name} (${c.id})
+   - Scope Total Leads: ${c.totalLeads} | Confirmed: ${c.confirmed} | Conversion: ${c.convRate}% | Fee: ₹${c.confirmedAmountTotal.toLocaleString("en-IN")}
+   - Year Breakdown: ${perYear}
+   - Audio Sessions: ${c.audioSessions} | Quality Stars: ${c.avgStars} / 5.0`;
+}).join("\n\n")}
 
 ================================================================================
 CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
@@ -1300,7 +1694,8 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `BOMIS_Executive_Management_Report_${new Date().toISOString().slice(0, 10)}.txt`;
+    const yrTag = selectedAcademicYear === "ALL" ? "All_Years" : selectedAcademicYear;
+    link.download = `BOMIS_Executive_Management_Report_${yrTag}_${new Date().toISOString().slice(0, 10)}.txt`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1400,19 +1795,55 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
       </div>
 
       {/* EXECUTIVE ADMISSIONS PIPELINE - 5 INTERACTIVE DATE METRIC CARDS */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
+      <div className="space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-sm font-black uppercase tracking-wider text-slate-700 dark:text-slate-300">
               📊 Admissions Pipeline — Interactive Date-Wise Metrics
             </h2>
             <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold border border-blue-200 dark:border-blue-900">
-              Click Any Card to Inspect Dates
+              {selectedAcademicYear === "ALL" ? "All Years Combined" : `AY ${selectedAcademicYear}`}
             </span>
           </div>
-          <span className="text-xs text-slate-400 hidden sm:inline">
-            Birla Open Minds • All Counsellors & Historical Data Combined
-          </span>
+
+          {/* Academic Year Global Report Switcher */}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mr-1">
+              Academic Year:
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedAcademicYear("ALL")}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer border whitespace-nowrap shrink-0 ${
+                selectedAcademicYear === "ALL"
+                  ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 border-slate-900 shadow-xs"
+                  : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              All Years ({academicYearSummary.all.confirmed}/{academicYearSummary.all.totalLeads})
+            </button>
+            {comparisonAcademicYears.map(yr => {
+              const info = academicYearSummary.byYear[yr] || { confirmed: 0, totalLeads: 0 };
+              const active = selectedAcademicYear === yr;
+              return (
+                <button
+                  key={yr}
+                  type="button"
+                  onClick={() => setSelectedAcademicYear(yr)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 border whitespace-nowrap shrink-0 ${
+                    active
+                      ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                      : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  <span>AY {yr}</span>
+                  <span className={`text-[10px] font-mono tabular-nums ${active ? "text-indigo-100" : "text-slate-400"}`}>
+                    ({info.confirmed}/{info.totalLeads})
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
@@ -1813,21 +2244,109 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
         </div>
       )}
 
-      {/* TAB CONTENT 2: COUNSELLOR PERFORMANCE LEADERBOARD */}
+      {/* TAB CONTENT 2: COUNSELLOR PERFORMANCE LEADERBOARD & ACADEMIC YEAR ADMISSION REPORT */}
       {activeTab === "counsellors" && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
             <div>
-              <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                <span>🏆 Admissions Staff Conversion Leaderboard</span>
+              <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                <span>🏆 Counsellor Academic Year Admission Report</span>
                 <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
-                  Ranked by Conversion %
+                  {selectedAcademicYear === "ALL" ? "All Years (26-27 & 27-28 Comparison)" : `AY ${selectedAcademicYear}`}
                 </span>
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Evaluates each counsellor's conversion rate, meeting voice compliance, and average quality star rating.
+                Inspect each counsellor's total enquiries, confirmed admissions, fee collected, and conversion rate by Academic Year.
               </p>
             </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={handleExportCounsellorReportPDF}
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer whitespace-nowrap shrink-0 transition-all"
+              >
+                <FileText size={14} />
+                <span>Download PDF Report</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportCounsellorReportCSV}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-all"
+              >
+                <Download size={14} />
+                <span>Export CSV</span>
+              </button>
+            </div>
+          </div>
+
+          {/* ACADEMIC YEAR TOTAL ADMISSION REPORT CARDS (Click any card to filter) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => setSelectedAcademicYear("ALL")}
+              className={`text-left p-4 rounded-xl border transition-all cursor-pointer ${
+                selectedAcademicYear === "ALL"
+                  ? "bg-slate-900 text-white border-slate-900 shadow-md ring-2 ring-slate-900/20"
+                  : "bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 hover:border-slate-400"
+              }`}
+            >
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider">
+                <span className={selectedAcademicYear === "ALL" ? "text-slate-300" : "text-slate-500"}>
+                  All Years Combined
+                </span>
+                <span className={`px-2 py-0.5 rounded text-[10px] font-mono ${selectedAcademicYear === "ALL" ? "bg-white/15 text-white" : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200"}`}>
+                  {academicYearSummary.all.conversionRate}% Conv
+                </span>
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2">
+                <span className="text-2xl font-black tabular-nums">{academicYearSummary.all.confirmed}</span>
+                <span className={`text-xs font-semibold tabular-nums ${selectedAcademicYear === "ALL" ? "text-slate-300" : "text-slate-500"}`}>
+                  Confirmed / {academicYearSummary.all.totalLeads} Leads
+                </span>
+              </div>
+              <div className={`mt-1.5 text-[11px] font-mono font-bold tabular-nums ${selectedAcademicYear === "ALL" ? "text-emerald-300" : "text-emerald-600 dark:text-emerald-400"}`}>
+                Fee Recorded: ₹{academicYearSummary.all.confirmedAmount.toLocaleString("en-IN")}
+              </div>
+            </button>
+
+            {comparisonAcademicYears.map((yr) => {
+              const info = academicYearSummary.byYear[yr] || { year: yr, shortLabel: shortYearLabel(yr), totalLeads: 0, confirmed: 0, conversionRate: 0, confirmedAmount: 0 };
+              const active = selectedAcademicYear === yr;
+              const isNextYr = yr.includes("2027");
+              return (
+                <button
+                  key={`report-card-${yr}`}
+                  type="button"
+                  onClick={() => setSelectedAcademicYear(yr)}
+                  className={`text-left p-4 rounded-xl border transition-all cursor-pointer ${
+                    active
+                      ? isNextYr
+                        ? "bg-cyan-700 text-white border-cyan-700 shadow-md ring-2 ring-cyan-600/25"
+                        : "bg-orange-600 text-white border-orange-600 shadow-md ring-2 ring-orange-500/25"
+                      : "bg-white dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider">
+                    <span className={active ? "text-white/90" : isNextYr ? "text-cyan-700 dark:text-cyan-300" : "text-orange-700 dark:text-orange-300"}>
+                      AY {yr} Total Report
+                    </span>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-mono ${active ? "bg-white/20 text-white" : "bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200"}`}>
+                      {info.conversionRate}% Conv
+                    </span>
+                  </div>
+                  <div className="mt-2 flex items-baseline justify-between gap-2">
+                    <span className="text-2xl font-black tabular-nums">{info.confirmed}</span>
+                    <span className={`text-xs font-semibold tabular-nums ${active ? "text-white/85" : "text-slate-500 dark:text-slate-400"}`}>
+                      Confirmed / {info.totalLeads} Leads
+                    </span>
+                  </div>
+                  <div className={`mt-1.5 text-[11px] font-mono font-bold tabular-nums ${active ? "text-white" : "text-emerald-600 dark:text-emerald-400"}`}>
+                    Fee Recorded: ₹{info.confirmedAmount.toLocaleString("en-IN")}
+                  </div>
+                </button>
+              );
+            })}
           </div>
 
           <div className="overflow-x-auto">
@@ -1836,8 +2355,18 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   <th className="py-3 px-4">Rank & Counsellor</th>
                   <th className="py-3 px-4">Staff ID</th>
-                  <th className="py-3 px-4 text-center">Total Calls</th>
-                  <th className="py-3 px-4 text-center">Confirmed</th>
+                  {selectedAcademicYear === "ALL" && comparisonAcademicYears.map(yr => (
+                    <th key={`th-${yr}`} className="py-3 px-3 text-center whitespace-nowrap">
+                      AY {shortYearLabel(yr)}
+                      <span className="block text-[9px] font-normal text-slate-400 normal-case">Conf / Leads</span>
+                    </th>
+                  ))}
+                  <th className="py-3 px-4 text-center">
+                    {selectedAcademicYear === "ALL" ? "Total Leads" : `${shortYearLabel(selectedAcademicYear)} Leads`}
+                  </th>
+                  <th className="py-3 px-4 text-center">
+                    {selectedAcademicYear === "ALL" ? "Confirmed" : `${shortYearLabel(selectedAcademicYear)} Conf.`}
+                  </th>
                   <th className="py-3 px-4">Conversion Rate</th>
                   <th className="py-3 px-4 text-center">Voice Audits</th>
                   <th className="py-3 px-4 text-center">Quality Rating</th>
@@ -1849,7 +2378,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                 {counsellorLeaderboard.map((c, idx) => (
                   <tr key={`leaderboard-tr-${c.id}-${c.name}-${idx}`} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors">
                     <td className="py-3.5 px-4 font-bold text-slate-900 dark:text-white flex items-center gap-2.5">
-                      <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black ${
+                      <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
                         idx === 0 ? "bg-amber-500 text-white shadow-md shadow-amber-500/30" :
                         idx === 1 ? "bg-slate-400 text-white" :
                         idx === 2 ? "bg-amber-700 text-white" : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300"
@@ -1859,9 +2388,18 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                       <span>{c.name}</span>
                     </td>
                     <td className="py-3.5 px-4 font-mono text-slate-500 text-[11px]">{c.id}</td>
-                    <td className="py-3.5 px-4 text-center font-bold">{c.totalLeads}</td>
+                    {selectedAcademicYear === "ALL" && comparisonAcademicYears.map(yr => {
+                      const st = c.byYear[yr] || { totalLeads: 0, confirmed: 0, amount: 0 };
+                      return (
+                        <td key={`td-${c.id}-${yr}`} className="py-3.5 px-3 text-center font-mono tabular-nums">
+                          <span className="font-black text-emerald-600 dark:text-emerald-400">{st.confirmed}</span>
+                          <span className="text-slate-400"> / {st.totalLeads}</span>
+                        </td>
+                      );
+                    })}
+                    <td className="py-3.5 px-4 text-center font-bold tabular-nums">{c.totalLeads}</td>
                     <td className="py-3.5 px-4 text-center font-bold">
-                      <div className="text-emerald-600 dark:text-emerald-400 font-black">{c.confirmed}</div>
+                      <div className="text-emerald-600 dark:text-emerald-400 font-black tabular-nums">{c.confirmed}</div>
                       {c.confirmed > 0 && (
                         <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                           ₹{c.confirmedAmountTotal.toLocaleString("en-IN")}
@@ -1880,7 +2418,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                             style={{ width: `${Math.min(100, c.convRate)}%` }}
                           />
                         </div>
-                        <span className="font-bold text-xs">{c.convRate}%</span>
+                        <span className="font-bold text-xs tabular-nums">{c.convRate}%</span>
                       </div>
                     </td>
                     <td className="py-3.5 px-4 text-center font-mono">
@@ -1921,6 +2459,32 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                   </tr>
                 ))}
               </tbody>
+              <tfoot>
+                <tr className="border-t-2 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 font-black text-slate-900 dark:text-white">
+                  <td className="py-3 px-4" colSpan={2}>
+                    TOTAL ({counsellorLeaderboard.length} Counsellors)
+                  </td>
+                  {selectedAcademicYear === "ALL" && comparisonAcademicYears.map(yr => {
+                    const st = leaderboardTotals.byYear[yr] || { totalLeads: 0, confirmed: 0 };
+                    return (
+                      <td key={`tfoot-${yr}`} className="py-3 px-3 text-center font-mono tabular-nums">
+                        <span className="text-emerald-600 dark:text-emerald-400">{st.confirmed}</span>
+                        <span className="text-slate-400 font-semibold"> / {st.totalLeads}</span>
+                      </td>
+                    );
+                  })}
+                  <td className="py-3 px-4 text-center tabular-nums">{leaderboardTotals.totalLeads}</td>
+                  <td className="py-3 px-4 text-center">
+                    <div className="text-emerald-600 dark:text-emerald-400 tabular-nums">{leaderboardTotals.confirmed}</div>
+                    <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                      ₹{leaderboardTotals.confirmedAmountTotal.toLocaleString("en-IN")}
+                    </div>
+                  </td>
+                  <td className="py-3 px-4 tabular-nums">{leaderboardTotals.convRate}%</td>
+                  <td className="py-3 px-4 text-center font-mono tabular-nums">{leaderboardTotals.audioSessions}</td>
+                  <td className="py-3 px-4" colSpan={3} />
+                </tr>
+              </tfoot>
             </table>
           </div>
         </div>

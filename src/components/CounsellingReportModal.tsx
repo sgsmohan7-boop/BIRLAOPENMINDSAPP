@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import { 
   X, 
   Copy, 
@@ -16,6 +16,12 @@ import {
   ChevronRight
 } from "lucide-react";
 import { CounsellingEnquiry } from "../types";
+import {
+  loadSavedAcademicYears,
+  mergeAcademicYearsList,
+  shortYearLabel,
+  subscribeAdmissionTargets
+} from "../utils/admissionTargets";
 
 interface CounsellingReportModalProps {
   isOpen: boolean;
@@ -32,8 +38,33 @@ export default function CounsellingReportModal({
   currentCounsellorName,
   userRole
 }: CounsellingReportModalProps) {
-  // Period filter: "day" | "week" | "month" | "custom"
-  const [period, setPeriod] = useState<"day" | "week" | "month" | "custom">("day");
+  // Period filter: "day" | "week" | "month" | "custom" | "all"
+  const [period, setPeriod] = useState<"day" | "week" | "month" | "custom" | "all">("day");
+
+  // Academic Year filter ("ALL" = combined all years, or "2026-2027", "2027-2028", etc.)
+  const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>("ALL");
+  const [academicYears, setAcademicYears] = useState<string[]>(() => {
+    const enqYears = (Array.isArray(enquiries) ? enquiries : [])
+      .map(e => (e?.academicYear || "").trim())
+      .filter(Boolean);
+    return loadSavedAcademicYears(enqYears);
+  });
+
+  useEffect(() => {
+    const enqYears = (Array.isArray(enquiries) ? enquiries : [])
+      .map(e => (e?.academicYear || "").trim())
+      .filter(Boolean);
+    setAcademicYears(prev => mergeAcademicYearsList(prev, loadSavedAcademicYears(enqYears)));
+  }, [enquiries]);
+
+  useEffect(() => {
+    const unsub = subscribeAdmissionTargets((_byYear, meta) => {
+      if (meta?.academicYears && meta.academicYears.length > 0) {
+        setAcademicYears(prev => mergeAcademicYearsList(prev, meta.academicYears));
+      }
+    });
+    return unsub;
+  }, []);
   
   // Date states
   const todayIso = useMemo(() => {
@@ -56,7 +87,7 @@ export default function CounsellingReportModal({
     return "ALL";
   });
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (userRole === "Counsellor" && currentCounsellorName) {
       setSelectedCounsellor(currentCounsellorName);
     }
@@ -137,14 +168,18 @@ export default function CounsellingReportModal({
     return `${day} ${mon} ${yr}`;
   };
 
-  // Helper to check if an enquiry belongs to Academic Year 2026-2027, 2027-2028, or 2028-2029
-  const getEnquiryAcademicYear = (e: CounsellingEnquiry): "2026-2027" | "2027-2028" | "2028-2029" => {
+  // Helper to normalize enquiry Academic Year (e.g., 2026-2027, 2027-2028, 2028-2029, etc.)
+  const getEnquiryAcademicYear = (e: CounsellingEnquiry): string => {
     if (e.academicYear) {
-      if (e.academicYear.includes("2028")) return "2028-2029";
-      if (e.academicYear.includes("2027")) return "2027-2028";
-      if (e.academicYear.includes("2026")) return "2026-2027";
+      const trimmed = e.academicYear.trim();
+      if (/^\d{4}-\d{4}$/.test(trimmed)) return trimmed;
+      if (trimmed.includes("2029")) return "2029-2030";
+      if (trimmed.includes("2028")) return "2028-2029";
+      if (trimmed.includes("2027")) return "2027-2028";
+      if (trimmed.includes("2026")) return "2026-2027";
     }
     const rawNo = (e.enquiryNo || e.id || "").toUpperCase();
+    if (rawNo.includes("2029") || rawNo.includes("29-30")) return "2029-2030";
     if (rawNo.includes("2028") || rawNo.includes("28-29")) return "2028-2029";
     if (rawNo.includes("2027") || rawNo.includes("27-28")) return "2027-2028";
     if (rawNo.includes("2026") || rawNo.includes("26-27")) return "2026-2027";
@@ -152,6 +187,7 @@ export default function CounsellingReportModal({
     const d = parseEnquiryDate(e.date, e.createdAt);
     if (d) {
       const yr = d.getFullYear();
+      if (yr >= 2029) return "2029-2030";
       if (yr === 2028) return "2028-2029";
       if (yr === 2027) return "2027-2028";
       if (yr <= 2026) return "2026-2027";
@@ -159,10 +195,20 @@ export default function CounsellingReportModal({
     return "2026-2027";
   };
 
-  // Filter enquiries matching period and counsellor
+  const matchesCounsellorScope = (e: CounsellingEnquiry): boolean => {
+    if (selectedCounsellor === "ALL") return true;
+    const normSelected = selectedCounsellor.trim().toLowerCase();
+    const eName = (e.counsellorName || "").trim().toLowerCase();
+    const eId = (e.counsellorId || "").trim().toLowerCase();
+    const matchName = eName.length > 0 && (eName === normSelected || eName.includes(normSelected) || normSelected.includes(eName));
+    const matchId = eId.length > 0 && (eId === normSelected || eId.includes(normSelected) || normSelected.includes(eId));
+    return matchName || matchId;
+  };
+
+  // Filter enquiries matching period, academic year, and counsellor
   const filteredEnquiries = useMemo(() => {
-    let targetStart: Date;
-    let targetEnd: Date;
+    let targetStart: Date | null = null;
+    let targetEnd: Date | null = null;
 
     const parseInputDate = (str: string) => {
       if (!str || typeof str !== "string") {
@@ -183,7 +229,6 @@ export default function CounsellingReportModal({
       targetEnd = new Date(targetStart.getFullYear(), targetStart.getMonth(), targetStart.getDate(), 23, 59, 59, 999);
     } else if (period === "week") {
       const sel = parseInputDate(selectedDate);
-      // Monday of current week
       const day = sel.getDay();
       const diffToMon = sel.getDate() - day + (day === 0 ? -6 : 1);
       targetStart = new Date(sel.setDate(diffToMon));
@@ -195,31 +240,28 @@ export default function CounsellingReportModal({
       const sel = parseInputDate(selectedDate);
       targetStart = new Date(sel.getFullYear(), sel.getMonth(), 1, 0, 0, 0, 0);
       targetEnd = new Date(sel.getFullYear(), sel.getMonth() + 1, 0, 23, 59, 59, 999);
-    } else {
+    } else if (period === "custom") {
       targetStart = parseInputDate(customStartDate);
       const endBase = parseInputDate(customEndDate);
       targetEnd = new Date(endBase.getFullYear(), endBase.getMonth(), endBase.getDate(), 23, 59, 59, 999);
     }
 
     return enquiries.filter(e => {
-      // Counsellor filter
-      if (selectedCounsellor !== "ALL") {
-        const normSelected = selectedCounsellor.trim().toLowerCase();
-        const eName = (e.counsellorName || "").trim().toLowerCase();
-        const eId = (e.counsellorId || "").trim().toLowerCase();
-        const matchName = eName.length > 0 && (eName === normSelected || eName.includes(normSelected) || normSelected.includes(eName));
-        const matchId = eId.length > 0 && (eId === normSelected || eId.includes(normSelected) || normSelected.includes(eId));
-        if (!matchName && !matchId) {
-          return false;
-        }
+      if (!matchesCounsellorScope(e)) return false;
+
+      if (selectedAcademicYear !== "ALL" && getEnquiryAcademicYear(e) !== selectedAcademicYear) {
+        return false;
       }
 
-      // Date filter
+      if (period === "all") {
+        return true;
+      }
+
       const d = parseEnquiryDate(e.date, e.createdAt);
-      if (!d) return false;
+      if (!d || !targetStart || !targetEnd) return false;
       return d >= targetStart && d <= targetEnd;
     });
-  }, [enquiries, period, selectedDate, customStartDate, customEndDate, selectedCounsellor]);
+  }, [enquiries, period, selectedDate, customStartDate, customEndDate, selectedCounsellor, selectedAcademicYear]);
 
   // Compute Metrics
   const metrics = useMemo(() => {
@@ -227,28 +269,47 @@ export default function CounsellingReportModal({
     let enquiries27_28 = 0;
     let enquiries28_29 = 0;
     let admissions26_27 = 0;
+    let admissions27_28 = 0;
+    let admissions28_29 = 0;
+    let admissionsTotalPeriod = 0;
     let childInterviews = 0;
     let audioSessionsCount = 0;
 
-    // Class breakdown
+    const enquiriesByYear: Record<string, number> = {};
+    const admissionsByYear: Record<string, number> = {};
     const classCounts: Record<string, number> = {};
+
+    type CounsellorBreakdown = {
+      name: string;
+      total: number;
+      confirmed: number;
+      pending: number;
+      ay2627Total: number;
+      ay2627Conf: number;
+      ay2728Total: number;
+      ay2728Conf: number;
+      ay2829Total: number;
+      ay2829Conf: number;
+      byYear: Record<string, { total: number; confirmed: number }>;
+    };
+    const counsellorMap: Record<string, CounsellorBreakdown> = {};
 
     filteredEnquiries.forEach(e => {
       const ay = getEnquiryAcademicYear(e);
-      if (ay === "2026-2027") {
-        enquiries26_27++;
-      } else if (ay === "2027-2028") {
-        enquiries27_28++;
-      } else {
-        enquiries28_29++;
+      enquiriesByYear[ay] = (enquiriesByYear[ay] || 0) + 1;
+      if (ay === "2026-2027") enquiries26_27++;
+      else if (ay === "2027-2028") enquiries27_28++;
+      else if (ay === "2028-2029") enquiries28_29++;
+
+      const isConfirmed = e.admissionStatus === "Admission Confirmed";
+      if (isConfirmed) {
+        admissionsTotalPeriod++;
+        admissionsByYear[ay] = (admissionsByYear[ay] || 0) + 1;
+        if (ay === "2026-2027") admissions26_27++;
+        else if (ay === "2027-2028") admissions27_28++;
+        else if (ay === "2028-2029") admissions28_29++;
       }
 
-      // Check admissions status
-      if (e.admissionStatus === "Admission Confirmed") {
-        admissions26_27++;
-      }
-
-      // Check child interview or entrance test
       if (
         e.admissionStatus === "Entrance Test Required" ||
         e.pointsDiscussed?.toLowerCase().includes("interview") ||
@@ -258,38 +319,105 @@ export default function CounsellingReportModal({
         childInterviews++;
       }
 
-      // Audio sessions
       if (e.audioRecording && (e.audioRecording.audioUrl || e.audioRecording.audioData || e.audioRecording.durationSeconds)) {
         audioSessionsCount++;
       }
 
-      // Class breakdown
       const cls = e.applyingForClass || "Unspecified";
       classCounts[cls] = (classCounts[cls] || 0) + 1;
+
+      const cName = (e.counsellorName || "Unassigned / Direct").trim() || "Unassigned / Direct";
+      if (!counsellorMap[cName]) {
+        counsellorMap[cName] = {
+          name: cName,
+          total: 0,
+          confirmed: 0,
+          pending: 0,
+          ay2627Total: 0,
+          ay2627Conf: 0,
+          ay2728Total: 0,
+          ay2728Conf: 0,
+          ay2829Total: 0,
+          ay2829Conf: 0,
+          byYear: {}
+        };
+      }
+      const cEntry = counsellorMap[cName];
+      cEntry.total += 1;
+      if (isConfirmed) cEntry.confirmed += 1;
+      else cEntry.pending += 1;
+
+      if (!cEntry.byYear[ay]) cEntry.byYear[ay] = { total: 0, confirmed: 0 };
+      cEntry.byYear[ay].total += 1;
+      if (isConfirmed) cEntry.byYear[ay].confirmed += 1;
+
+      if (ay === "2026-2027") {
+        cEntry.ay2627Total += 1;
+        if (isConfirmed) cEntry.ay2627Conf += 1;
+      } else if (ay === "2027-2028") {
+        cEntry.ay2728Total += 1;
+        if (isConfirmed) cEntry.ay2728Conf += 1;
+      } else if (ay === "2028-2029") {
+        cEntry.ay2829Total += 1;
+        if (isConfirmed) cEntry.ay2829Conf += 1;
+      }
     });
 
-    // Total cumulative confirmed admissions in app for 2026-2027 (100% original app data)
-    const allConfirmedSoftware = enquiries.filter(e => 
-      e.admissionStatus === "Admission Confirmed" && getEnquiryAcademicYear(e) === "2026-2027"
+    const counsellorRows = Object.values(counsellorMap).sort((a, b) => {
+      if (b.confirmed !== a.confirmed) return b.confirmed - a.confirmed;
+      return b.total - a.total;
+    });
+
+    // Cumulative totals in App Database (respecting selectedCounsellor scope across all dates)
+    const scopedAllTime = enquiries.filter(matchesCounsellorScope);
+    const totalConfirmedByYear: Record<string, number> = {};
+    const totalLeadsByYear: Record<string, number> = {};
+    scopedAllTime.forEach(e => {
+      const ay = getEnquiryAcademicYear(e);
+      totalLeadsByYear[ay] = (totalLeadsByYear[ay] || 0) + 1;
+      if (e.admissionStatus === "Admission Confirmed") {
+        totalConfirmedByYear[ay] = (totalConfirmedByYear[ay] || 0) + 1;
+      }
+    });
+
+    const totalConfirmed26_27 = totalConfirmedByYear["2026-2027"] || 0;
+    const totalConfirmed27_28 = totalConfirmedByYear["2027-2028"] || 0;
+    const totalConfirmed28_29 = totalConfirmedByYear["2028-2029"] || 0;
+    const allConfirmedTotalScope = scopedAllTime.filter(e => e.admissionStatus === "Admission Confirmed").length;
+
+    const allConfirmedSoftware =
+      selectedAcademicYear === "ALL"
+        ? allConfirmedTotalScope
+        : (totalConfirmedByYear[selectedAcademicYear] || 0);
+
+    const entranceTestsTotal = scopedAllTime.filter(e =>
+      e.admissionStatus === "Entrance Test Required" &&
+      (selectedAcademicYear === "ALL" || getEnquiryAcademicYear(e) === selectedAcademicYear)
     ).length;
 
-    // Total Entrance Tests in App (all enquiries with "Entrance Test Required")
-    const entranceTestsTotal = enquiries.filter(e => 
+    const entranceTestsPeriod = filteredEnquiries.filter(e =>
       e.admissionStatus === "Entrance Test Required"
     ).length;
 
-    // Entrance Tests in this specific period
-    const entranceTestsPeriod = filteredEnquiries.filter(e => 
-      e.admissionStatus === "Entrance Test Required"
-    ).length;
-
-    const cumulativeTotal = baselineAdmissions + allConfirmedSoftware;
+    const applyBaseline = selectedAcademicYear === "ALL" || selectedAcademicYear === "2026-2027";
+    const cumulativeTotal = (applyBaseline ? baselineAdmissions : 0) + allConfirmedSoftware;
 
     return {
       enquiries26_27,
       enquiries27_28,
       enquiries28_29,
+      enquiriesByYear,
       admissions26_27,
+      admissions27_28,
+      admissions28_29,
+      admissionsTotalPeriod,
+      admissionsByYear,
+      totalConfirmed26_27,
+      totalConfirmed27_28,
+      totalConfirmed28_29,
+      totalConfirmedByYear,
+      totalLeadsByYear,
+      allConfirmedTotalScope,
       childInterviews,
       entranceTestsTotal,
       entranceTestsPeriod,
@@ -297,12 +425,19 @@ export default function CounsellingReportModal({
       cumulativeTotal,
       audioSessionsCount,
       classCounts,
+      counsellorRows,
       totalCount: filteredEnquiries.length
     };
-  }, [filteredEnquiries, enquiries, baselineAdmissions]);
+  }, [filteredEnquiries, enquiries, baselineAdmissions, selectedAcademicYear, selectedCounsellor]);
 
   // Formatted date label for display
   const periodLabel = useMemo(() => {
+    if (period === "all") {
+      return selectedAcademicYear === "ALL"
+        ? "All Academic Years (Full Cumulative Total)"
+        : `Full Academic Year ${selectedAcademicYear}`;
+    }
+
     const parse = (s: string) => {
       const [y, m, d] = s.split("-").map(Number);
       return new Date(y, m - 1, d);
@@ -326,43 +461,98 @@ export default function CounsellingReportModal({
       return `${months[sel.getMonth()]} ${sel.getFullYear()}`;
     }
     return `${formatReportDateLabel(parse(customStartDate))} - ${formatReportDateLabel(parse(customEndDate))}`;
-  }, [period, selectedDate, customStartDate, customEndDate]);
+  }, [period, selectedDate, customStartDate, customEndDate, selectedAcademicYear]);
 
-  // Standard WhatsApp Message Text (Matching the user's exact forwarded format!)
+  // Standard WhatsApp Message Text
   const whatsAppText = useMemo(() => {
-    const updateTitle = period === "day" 
-      ? "Today's Update" 
-      : period === "week" 
-        ? "Weekly Update" 
-        : period === "month" 
-          ? "Monthly Update" 
-          : "Period Update";
+    const updateTitle = period === "all"
+      ? "Academic Year Report"
+      : period === "day"
+        ? "Today's Update"
+        : period === "week"
+          ? "Weekly Update"
+          : period === "month"
+            ? "Monthly Update"
+            : "Period Update";
 
     const lines = [
       salutation,
       `${updateTitle.padEnd(20, " ")}: ${periodLabel}`,
-      `Enquiries 2026-2027    : ${metrics.enquiries26_27}`,
-      `Enquiries 2027-2028    : ${metrics.enquiries27_28}`,
     ];
 
-    if (metrics.enquiries28_29 > 0) {
+    if (selectedCounsellor !== "ALL") {
+      lines.push(`${"Counsellor".padEnd(20, " ")}: ${selectedCounsellor}`);
+    }
+    if (selectedAcademicYear !== "ALL") {
+      lines.push(`${"Academic Year".padEnd(20, " ")}: AY ${selectedAcademicYear}`);
+    }
+
+    if (selectedAcademicYear === "ALL" || selectedAcademicYear === "2026-2027") {
+      lines.push(`Enquiries 2026-2027    : ${metrics.enquiries26_27}`);
+    }
+    if (selectedAcademicYear === "ALL" || selectedAcademicYear === "2027-2028") {
+      lines.push(`Enquiries 2027-2028    : ${metrics.enquiries27_28}`);
+    }
+    if (metrics.enquiries28_29 > 0 || selectedAcademicYear === "2028-2029") {
       lines.push(`Enquiries 2028-2029    : ${metrics.enquiries28_29}`);
     }
 
+    if (selectedAcademicYear === "ALL" || selectedAcademicYear === "2026-2027") {
+      lines.push(`Admissions 2026-2027   : ${metrics.admissions26_27}`);
+    }
+    if (selectedAcademicYear === "ALL" || selectedAcademicYear === "2027-2028") {
+      lines.push(`Admissions 2027-2028   : ${metrics.admissions27_28}`);
+    }
+    if (metrics.admissions28_29 > 0 || selectedAcademicYear === "2028-2029") {
+      lines.push(`Admissions 2028-2029   : ${metrics.admissions28_29}`);
+    }
+
     lines.push(
-      `Admissions 2026-2027   : ${metrics.admissions26_27}`,
       `Child Interviews       : ${metrics.childInterviews}`,
-      `Entrance Tests (Total) : ${metrics.entranceTestsTotal}`,
-      `Total Admissions - ${metrics.cumulativeTotal} (AY 2026-2027)`
+      `Entrance Tests (Total) : ${metrics.entranceTestsTotal}`
     );
 
-    return lines.join("\n");
-  }, [salutation, period, periodLabel, metrics]);
+    if (selectedAcademicYear === "ALL") {
+      lines.push(
+        `Total Admissions 26-27 : ${metrics.totalConfirmed26_27 + baselineAdmissions}`,
+        `Total Admissions 27-28 : ${metrics.totalConfirmed27_28}`
+      );
+      if (metrics.totalConfirmed28_29 > 0) {
+        lines.push(`Total Admissions 28-29 : ${metrics.totalConfirmed28_29}`);
+      }
+      lines.push(`Grand Total Admissions : ${metrics.cumulativeTotal}`);
+    } else {
+      lines.push(`Total Admissions - ${metrics.cumulativeTotal} (AY ${selectedAcademicYear})`);
+    }
 
-  // Full Detailed Report with Class breakdown
+    if (period === "all" && selectedCounsellor === "ALL" && metrics.counsellorRows.length > 0) {
+      lines.push("", "Counsellor-Wise Total Admissions:");
+      metrics.counsellorRows.forEach(c => {
+        if (selectedAcademicYear === "ALL") {
+          lines.push(`• ${c.name}: 26-27 (${c.ay2627Conf}/${c.ay2627Total}) | 27-28 (${c.ay2728Conf}/${c.ay2728Total}) | Total: ${c.confirmed}`);
+        } else {
+          lines.push(`• ${c.name}: ${c.confirmed} Confirmed / ${c.total} Leads`);
+        }
+      });
+    }
+
+    return lines.join("\n");
+  }, [salutation, period, periodLabel, metrics, selectedCounsellor, selectedAcademicYear, baselineAdmissions]);
+
+  // Full Detailed Report with Counsellor + Class breakdown
   const detailedReportText = useMemo(() => {
     const classLines = Object.entries(metrics.classCounts)
       .map(([cls, cnt]) => `  • ${cls.padEnd(22, " ")}: ${cnt}`)
+      .join("\n");
+
+    const counsellorLines = metrics.counsellorRows
+      .map(c => {
+        const pct = c.total > 0 ? Math.round((c.confirmed / c.total) * 100) : 0;
+        if (selectedAcademicYear === "ALL") {
+          return `  • ${c.name.padEnd(22, " ")} | 26-27: ${c.ay2627Conf}/${c.ay2627Total} | 27-28: ${c.ay2728Conf}/${c.ay2728Total} | Total Conf: ${c.confirmed} (${pct}%)`;
+        }
+        return `  • ${c.name.padEnd(22, " ")} | Leads: ${c.total} | Confirmed: ${c.confirmed} (${pct}%)`;
+      })
       .join("\n");
 
     return [
@@ -372,14 +562,18 @@ export default function CounsellingReportModal({
       `========================================`,
       whatsAppText,
       `----------------------------------------`,
+      `Academic Year Filter      : ${selectedAcademicYear === "ALL" ? "All Academic Years" : `AY ${selectedAcademicYear}`}`,
       `Total Audio Sessions Logged: ${metrics.audioSessionsCount}`,
       `Selected Counsellor Scope : ${selectedCounsellor === "ALL" ? "All Counsellors" : selectedCounsellor}`,
+      `----------------------------------------`,
+      `COUNSELLOR-WISE ADMISSION REPORT:`,
+      counsellorLines || "  (No counsellor data for this scope)",
       `----------------------------------------`,
       `GRADE-WISE ENQUIRY BREAKDOWN:`,
       classLines || "  (No grade data for this period)",
       `========================================`
     ].join("\n");
-  }, [whatsAppText, metrics, selectedCounsellor]);
+  }, [whatsAppText, metrics, selectedCounsellor, selectedAcademicYear]);
 
   const handleCopyWhatsApp = () => {
     navigator.clipboard.writeText(whatsAppText);
@@ -415,17 +609,21 @@ export default function CounsellingReportModal({
 
   const handleGeneratePDFReport = () => {
     const generatedOn = new Date().toLocaleString("en-IN", { dateStyle: "full", timeStyle: "medium" });
-    const printWindow = window.open("", "_blank", "width=900,height=800");
+    const printWindow = window.open("", "_blank", "width=950,height=820");
     if (!printWindow) {
       alert("Please allow pop-ups to generate PDF report.");
       return;
     }
 
+    const aySummaryLabel = selectedAcademicYear === "ALL"
+      ? `AY 2026-2027 Confirmed: ${metrics.totalConfirmed26_27 + baselineAdmissions} &nbsp;|&nbsp; AY 2027-2028 Confirmed: ${metrics.totalConfirmed27_28} &nbsp;|&nbsp; Grand Total: ${metrics.cumulativeTotal}`
+      : `Total Admissions AY ${selectedAcademicYear}: ${metrics.cumulativeTotal} Confirmed`;
+
     const htmlContent = `
       <!DOCTYPE html>
       <html>
       <head>
-        <title>BIRLA OPEN MINDS — Counselling & Admissions Periodical Report</title>
+        <title>BIRLA OPEN MINDS — Counselling & Admissions Academic Year Report</title>
         <style>
           @page { size: A4 portrait; margin: 12mm; }
           body {
@@ -454,19 +652,19 @@ export default function CounsellingReportModal({
           .card-val { font-size: 20px; font-weight: 900; color: #0f172a; margin-top: 2px; }
           .total-box { background: #fff7ed; border: 1.5px solid #fdba74; padding: 12px; border-radius: 8px; margin-bottom: 16px; font-weight: 800; font-size: 13px; color: #9a3412; }
           .text-preview { background: #e7f8e8; border: 1px solid #b6e7b9; padding: 12px; border-radius: 8px; font-family: monospace; font-size: 11px; white-space: pre-wrap; margin-bottom: 16px; }
-          table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-          th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; font-size: 10.5px; }
+          table { width: 100%; border-collapse: collapse; margin-top: 8px; margin-bottom: 14px; }
+          th, td { border: 1px solid #cbd5e1; padding: 7px 9px; text-align: left; font-size: 10.5px; }
           th { background: #f1f5f9; font-weight: 800; text-transform: uppercase; font-size: 9px; }
-          .sig-row { margin-top: 40px; display: flex; justify-content: space-between; padding-top: 16px; border-top: 1px dashed #cbd5e1; }
-          .sig { text-align: center; width: 220px; font-weight: 700; font-size: 10px; text-transform: uppercase; border-top: 1px solid #475569; padding-top: 4px; margin-top: 30px; }
+          .sig-row { margin-top: 36px; display: flex; justify-content: space-between; padding-top: 16px; border-top: 1px dashed #cbd5e1; }
+          .sig { text-align: center; width: 220px; font-weight: 700; font-size: 10px; text-transform: uppercase; border-top: 1px solid #475569; padding-top: 4px; margin-top: 28px; }
         </style>
       </head>
       <body>
         <div class="header">
           <div>
             <div class="title">BIRLA OPEN MINDS INTERNATIONAL SCHOOL</div>
-            <div class="subtitle">COUNSELLING &amp; ADMISSIONS DEPARTMENT REPORT</div>
-            <div class="meta">Period: ${periodLabel} • Counsellor Scope: ${selectedCounsellor === "ALL" ? "All Counsellors" : selectedCounsellor}</div>
+            <div class="subtitle">COUNSELLING &amp; ADMISSIONS ACADEMIC YEAR REPORT</div>
+            <div class="meta">Period: ${periodLabel} • Academic Year: ${selectedAcademicYear === "ALL" ? "All Years" : selectedAcademicYear} • Scope: ${selectedCounsellor === "ALL" ? "All Counsellors" : selectedCounsellor}</div>
           </div>
           <div style="text-align: right;">
             <div style="font-weight: 900; font-size: 14px; color: #ea580c;">OFFICIAL SUMMARY</div>
@@ -475,25 +673,21 @@ export default function CounsellingReportModal({
         </div>
 
         <div class="total-box">
-          🎓 Total Admissions AY 2026-2027: ${metrics.cumulativeTotal} Confirmed
+          🎓 ${aySummaryLabel}
         </div>
 
         <div class="grid">
           <div class="card">
-            <div class="card-title">Enquiries 2026-2027</div>
-            <div class="card-val">${metrics.enquiries26_27}</div>
+            <div class="card-title">AY 2026-2027 (Enq / Conf)</div>
+            <div class="card-val">${metrics.enquiries26_27} / ${metrics.admissions26_27}</div>
           </div>
           <div class="card">
-            <div class="card-title">Enquiries 2027-2028</div>
-            <div class="card-val">${metrics.enquiries27_28}</div>
+            <div class="card-title">AY 2027-2028 (Enq / Conf)</div>
+            <div class="card-val">${metrics.enquiries27_28} / ${metrics.admissions27_28}</div>
           </div>
           <div class="card">
-            <div class="card-title">Enquiries 2028-2029</div>
-            <div class="card-val">${metrics.enquiries28_29}</div>
-          </div>
-          <div class="card">
-            <div class="card-title">Admissions Confirmed</div>
-            <div class="card-val">${metrics.admissions26_27}</div>
+            <div class="card-title">Period Confirmed Total</div>
+            <div class="card-val">${metrics.admissionsTotalPeriod}</div>
           </div>
           <div class="card">
             <div class="card-title">Child Interviews</div>
@@ -503,13 +697,48 @@ export default function CounsellingReportModal({
             <div class="card-title">Entrance Tests (Total)</div>
             <div class="card-val">${metrics.entranceTestsTotal}</div>
           </div>
+          <div class="card">
+            <div class="card-title">Total Leads in Scope</div>
+            <div class="card-val">${metrics.totalCount}</div>
+          </div>
         </div>
+
+        ${metrics.counsellorRows.length > 0 ? `
+          <div class="subtitle" style="margin-top: 12px; margin-bottom: 4px;">Counsellor-Wise Academic Year Report (${metrics.counsellorRows.length} Counsellors):</div>
+          <table>
+            <thead>
+              <tr>
+                <th>Counsellor Name</th>
+                <th style="text-align: center;">AY 26-27 (Conf / Leads)</th>
+                <th style="text-align: center;">AY 27-28 (Conf / Leads)</th>
+                <th style="text-align: center;">Total Leads</th>
+                <th style="text-align: center;">Total Confirmed</th>
+                <th style="text-align: center;">Conv. %</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${metrics.counsellorRows.map(c => {
+                const pct = c.total > 0 ? Math.round((c.confirmed / c.total) * 100) : 0;
+                return `
+                  <tr>
+                    <td><strong>${c.name}</strong></td>
+                    <td style="text-align: center; font-family: monospace;">${c.ay2627Conf} / ${c.ay2627Total}</td>
+                    <td style="text-align: center; font-family: monospace;">${c.ay2728Conf} / ${c.ay2728Total}</td>
+                    <td style="text-align: center; font-family: monospace;">${c.total}</td>
+                    <td style="text-align: center; font-weight: 800; font-family: monospace; color: #059669;">${c.confirmed}</td>
+                    <td style="text-align: center; font-family: monospace;">${pct}%</td>
+                  </tr>
+                `;
+              }).join("")}
+            </tbody>
+          </table>
+        ` : ""}
 
         <div class="subtitle" style="margin-bottom: 6px;">WhatsApp Report Snapshot:</div>
         <div class="text-preview">${whatsAppText}</div>
 
         ${Object.keys(metrics.classCounts).length > 0 ? `
-          <div class="subtitle" style="margin-top: 16px; margin-bottom: 6px;">Grade-Wise Distribution (${metrics.totalCount} enquiries):</div>
+          <div class="subtitle" style="margin-top: 14px; margin-bottom: 6px;">Grade-Wise Distribution (${metrics.totalCount} enquiries):</div>
           <table>
             <thead>
               <tr>
@@ -587,20 +816,58 @@ export default function CounsellingReportModal({
         {/* MODAL BODY */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1">
 
+          {/* ACADEMIC YEAR SELECTOR BAR */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/70 dark:bg-indigo-950/30 p-2.5 rounded-xl border border-indigo-200/80 dark:border-indigo-800/50">
+            <div className="flex items-center gap-2">
+              <GraduationCap size={15} className="text-indigo-600 dark:text-indigo-400" />
+              <span className="text-[11px] font-black uppercase tracking-wider text-indigo-900 dark:text-indigo-200">
+                Academic Year Filter:
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedAcademicYear("ALL")}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  selectedAcademicYear === "ALL"
+                    ? "bg-indigo-600 text-white shadow-xs"
+                    : "bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                }`}
+              >
+                All Years Combined
+              </button>
+              {academicYears.map(yr => (
+                <button
+                  type="button"
+                  key={yr}
+                  onClick={() => setSelectedAcademicYear(yr)}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    selectedAcademicYear === yr
+                      ? "bg-indigo-600 text-white shadow-xs"
+                      : "bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                  }`}
+                >
+                  AY {shortYearLabel(yr)} ({yr})
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* PERIOD FILTER TABS */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-50 dark:bg-slate-850 p-2 rounded-xl border border-slate-200 dark:border-slate-750">
-            <div className="flex items-center gap-1 w-full sm:w-auto">
+            <div className="flex flex-wrap items-center gap-1 w-full sm:w-auto">
               {[
-                { id: "day", label: "📅 Day-wise (Daily)" },
+                { id: "day", label: "📅 Day-wise" },
                 { id: "week", label: "🗓️ Weekly" },
                 { id: "month", label: "📆 Monthly" },
-                { id: "custom", label: "🎯 Custom Range" }
+                { id: "custom", label: "🎯 Custom" },
+                { id: "all", label: "🎓 Full Year Total" }
               ].map(t => (
                 <button
                   type="button"
                   key={t.id}
                   onClick={() => setPeriod(t.id as any)}
-                  className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  className={`flex-1 sm:flex-initial px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                     period === t.id
                       ? "bg-orange-600 text-white shadow-xs"
                       : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
@@ -634,6 +901,15 @@ export default function CounsellingReportModal({
 
           {/* DATE PICKERS BASED ON PERIOD */}
           <div className="flex flex-wrap items-center gap-3 bg-amber-50/60 dark:bg-amber-950/20 p-3 rounded-xl border border-amber-200/80 dark:border-amber-800/40 text-xs">
+            {period === "all" && (
+              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 font-bold">
+                <Sparkles size={14} className="text-orange-600" />
+                <span>
+                  Showing Complete Cumulative Total for {selectedAcademicYear === "ALL" ? "All Academic Years (26-27, 27-28, etc.)" : `AY ${selectedAcademicYear}`}
+                </span>
+              </div>
+            )}
+
             {period === "day" && (
               <div className="flex items-center gap-2">
                 <span className="font-bold text-slate-700 dark:text-slate-300">Select Date:</span>
@@ -720,51 +996,76 @@ export default function CounsellingReportModal({
           </div>
 
           {/* LIVE METRIC CARDS OVERVIEW */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <div className="bg-slate-50 dark:bg-slate-800/60 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700">
-              <p className="text-[10px] font-bold text-slate-500 uppercase">Enquiries 2026-2027</p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
+              <p className="text-[10px] font-bold text-slate-500 uppercase">Enquiries 26-27</p>
               <p className="text-2xl font-black text-slate-900 dark:text-white mt-0.5">{metrics.enquiries26_27}</p>
-              <p className="text-[10px] text-slate-400 mt-0.5">Current Academic Year</p>
+              <p className="text-[10px] text-slate-400 mt-0.5">AY 2026-2027</p>
             </div>
 
-            <div className="bg-cyan-50 dark:bg-cyan-950/40 p-3.5 rounded-xl border border-cyan-200 dark:border-cyan-800">
-              <p className="text-[10px] font-bold text-cyan-700 dark:text-cyan-300 uppercase">Enquiries 2027-2028</p>
-              <p className="text-2xl font-black text-cyan-900 dark:text-cyan-100 mt-0.5">{metrics.enquiries27_28}</p>
-              <p className="text-[10px] text-cyan-600 dark:text-cyan-400 mt-0.5">Next Year Advance Leads</p>
-            </div>
-
-            <div className="bg-emerald-50 dark:bg-emerald-950/40 p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800">
-              <p className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 uppercase">Admissions Confirmed</p>
+            <div className="bg-emerald-50 dark:bg-emerald-950/40 p-3 rounded-xl border border-emerald-200 dark:border-emerald-800">
+              <p className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 uppercase">Adm. 26-27</p>
               <p className="text-2xl font-black text-emerald-900 dark:text-emerald-100 mt-0.5">{metrics.admissions26_27}</p>
-              <p className="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">Closed in this Period</p>
+              <p className="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">Confirmed 26-27</p>
             </div>
 
-            <div className="bg-purple-50 dark:bg-purple-950/40 p-3.5 rounded-xl border border-purple-200 dark:border-purple-800">
+            <div className="bg-cyan-50 dark:bg-cyan-950/40 p-3 rounded-xl border border-cyan-200 dark:border-cyan-800">
+              <p className="text-[10px] font-bold text-cyan-700 dark:text-cyan-300 uppercase">Enquiries 27-28</p>
+              <p className="text-2xl font-black text-cyan-900 dark:text-cyan-100 mt-0.5">{metrics.enquiries27_28}</p>
+              <p className="text-[10px] text-cyan-600 dark:text-cyan-400 mt-0.5">AY 2027-2028</p>
+            </div>
+
+            <div className="bg-teal-50 dark:bg-teal-950/40 p-3 rounded-xl border border-teal-200 dark:border-teal-800">
+              <p className="text-[10px] font-bold text-teal-700 dark:text-teal-300 uppercase">Adm. 27-28</p>
+              <p className="text-2xl font-black text-teal-900 dark:text-teal-100 mt-0.5">{metrics.admissions27_28}</p>
+              <p className="text-[10px] text-teal-600 dark:text-teal-400 mt-0.5">Confirmed 27-28</p>
+            </div>
+
+            <div className="bg-purple-50 dark:bg-purple-950/40 p-3 rounded-xl border border-purple-200 dark:border-purple-800">
               <p className="text-[10px] font-bold text-purple-700 dark:text-purple-300 uppercase">Child Interviews</p>
               <p className="text-2xl font-black text-purple-900 dark:text-purple-100 mt-0.5">{metrics.childInterviews}</p>
-              <p className="text-[10px] text-purple-600 dark:text-purple-400 mt-0.5">Interaction / Schedule</p>
+              <p className="text-[10px] text-purple-600 dark:text-purple-400 mt-0.5">Interaction / Sched.</p>
             </div>
 
-            <div className="bg-indigo-50 dark:bg-indigo-950/40 p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800">
-              <p className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase">Entrance Tests (Total)</p>
+            <div className="bg-indigo-50 dark:bg-indigo-950/40 p-3 rounded-xl border border-indigo-200 dark:border-indigo-800">
+              <p className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase">Entrance Tests</p>
               <p className="text-2xl font-black text-indigo-900 dark:text-indigo-100 mt-0.5">{metrics.entranceTestsTotal}</p>
-              <p className="text-[10px] text-indigo-600 dark:text-indigo-400 mt-0.5">App Database Total</p>
+              <p className="text-[10px] text-indigo-600 dark:text-indigo-400 mt-0.5">Database Total</p>
             </div>
           </div>
 
-          {/* TOTAL ADMISSIONS - 100% APP ORIGINAL DATA */}
+          {/* TOTAL ADMISSIONS BY ACADEMIC YEAR - 100% APP ORIGINAL DATA */}
           <div className="bg-gradient-to-r from-orange-500/10 via-amber-500/10 to-indigo-500/10 p-3.5 rounded-xl border border-orange-200 dark:border-orange-900/60 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-orange-600 text-white flex items-center justify-center font-black">
+              <div className="w-9 h-9 rounded-xl bg-orange-600 text-white flex items-center justify-center font-black shrink-0">
                 <GraduationCap size={18} />
               </div>
               <div>
-                <p className="text-xs font-black text-slate-900 dark:text-white">
-                  Total Admissions: <span className="text-orange-600 dark:text-orange-400 text-base font-black">{metrics.cumulativeTotal}</span> (AY 2026-2027)
-                </p>
-                <p className="text-[10px] text-slate-500">
-                  {baselineAdmissions > 0 
-                    ? `Live from App Database (${metrics.allConfirmedSoftware} Confirmed) + Register Baseline (${baselineAdmissions})`
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-black text-slate-900 dark:text-white">
+                  <span>
+                    {selectedAcademicYear === "ALL"
+                      ? <>Grand Total Admissions: <span className="text-orange-600 dark:text-orange-400 text-base">{metrics.cumulativeTotal}</span></>
+                      : <>Total Admissions (AY {selectedAcademicYear}): <span className="text-orange-600 dark:text-orange-400 text-base">{metrics.cumulativeTotal}</span></>}
+                  </span>
+                  {selectedAcademicYear === "ALL" && (
+                    <span className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200">
+                        26-27 Total: {metrics.totalConfirmed26_27 + baselineAdmissions}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-cyan-100 dark:bg-cyan-900/50 text-cyan-800 dark:text-cyan-200">
+                        27-28 Total: {metrics.totalConfirmed27_28}
+                      </span>
+                      {metrics.totalConfirmed28_29 > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/50 text-indigo-800 dark:text-indigo-200">
+                          28-29 Total: {metrics.totalConfirmed28_29}
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  {baselineAdmissions > 0 && (selectedAcademicYear === "ALL" || selectedAcademicYear === "2026-2027")
+                    ? `Live from App Database (${metrics.allConfirmedSoftware} Confirmed) + Register Baseline (${baselineAdmissions} for 26-27)`
                     : `Live Original App Database Count (${metrics.allConfirmedSoftware} Confirmed Admissions)`}
                 </p>
               </div>
@@ -802,7 +1103,73 @@ export default function CounsellingReportModal({
             </div>
           </div>
 
-          {/* WHATSAPP MESSAGE PREVIEW (EXACTLY MATCHING USER'S SCREENSHOT) */}
+          {/* COUNSELLOR-WISE ACADEMIC YEAR ADMISSION BREAKDOWN */}
+          {metrics.counsellorRows.length > 0 && (
+            <div className="bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+              <div className="px-4 py-2.5 bg-slate-100/80 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
+                <span className="text-[11px] font-black uppercase text-slate-800 dark:text-slate-200 tracking-wider flex items-center gap-1.5">
+                  <Users size={13} className="text-orange-600" />
+                  <span>
+                    Counsellor-Wise Academic Year Report ({selectedAcademicYear === "ALL" ? "26-27 & 27-28 Comparison" : `AY ${selectedAcademicYear}`})
+                  </span>
+                </span>
+                <span className="text-[10px] font-bold text-slate-500">
+                  {metrics.counsellorRows.length} Counsellors
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-700 text-[10px] uppercase text-slate-500 bg-white/60 dark:bg-slate-900/40">
+                      <th className="py-2 px-3 font-bold">Counsellor</th>
+                      {selectedAcademicYear === "ALL" ? (
+                        <>
+                          <th className="py-2 px-3 font-bold text-center text-emerald-700 dark:text-emerald-300">26-27 (Conf / Leads)</th>
+                          <th className="py-2 px-3 font-bold text-center text-cyan-700 dark:text-cyan-300">27-28 (Conf / Leads)</th>
+                        </>
+                      ) : (
+                        <th className="py-2 px-3 font-bold text-center">{shortYearLabel(selectedAcademicYear)} Leads</th>
+                      )}
+                      <th className="py-2 px-3 font-bold text-center">Total Conf.</th>
+                      <th className="py-2 px-3 font-bold text-right">Conv %</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/70">
+                    {metrics.counsellorRows.map(c => {
+                      const pct = c.total > 0 ? Math.round((c.confirmed / c.total) * 100) : 0;
+                      return (
+                        <tr key={c.name} className="hover:bg-white/70 dark:hover:bg-slate-800/60">
+                          <td className="py-2 px-3 font-bold text-slate-800 dark:text-slate-100">{c.name}</td>
+                          {selectedAcademicYear === "ALL" ? (
+                            <>
+                              <td className="py-2 px-3 text-center font-mono">
+                                <span className="font-black text-emerald-600 dark:text-emerald-400">{c.ay2627Conf}</span>
+                                <span className="text-slate-400"> / {c.ay2627Total}</span>
+                              </td>
+                              <td className="py-2 px-3 text-center font-mono">
+                                <span className="font-black text-cyan-600 dark:text-cyan-400">{c.ay2728Conf}</span>
+                                <span className="text-slate-400"> / {c.ay2728Total}</span>
+                              </td>
+                            </>
+                          ) : (
+                            <td className="py-2 px-3 text-center font-mono text-slate-600 dark:text-slate-300">{c.total}</td>
+                          )}
+                          <td className="py-2 px-3 text-center font-mono font-black text-orange-600 dark:text-orange-400">
+                            {c.confirmed}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-slate-700 dark:text-slate-300">
+                            {pct}%
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* WHATSAPP MESSAGE PREVIEW */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-black uppercase text-slate-900 dark:text-white tracking-wider flex items-center gap-1.5">
