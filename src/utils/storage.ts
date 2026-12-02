@@ -952,7 +952,9 @@ export const loadCounsellorAccounts = (): CounsellorAccount[] => {
 export const saveCounsellorAccounts = (accounts: CounsellorAccount[]) => {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(KEYS.COUNSELLOR_ACCOUNTS, JSON.stringify(accounts));
+    const serialized = JSON.stringify(accounts);
+    if (localStorage.getItem(KEYS.COUNSELLOR_ACCOUNTS) === serialized) return;
+    localStorage.setItem(KEYS.COUNSELLOR_ACCOUNTS, serialized);
     window.dispatchEvent(new CustomEvent("counsellor_accounts_updated", { detail: accounts }));
     if ("BroadcastChannel" in window) {
       const channel = new BroadcastChannel("birla_accounts_sync");

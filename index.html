@@ -39,11 +39,28 @@
             }
           } catch(e) {}
         };
-        // Unregister any stale service workers on preview/dev run.app domains so they never serve stale HTML/JS
+        // Unregister any stale service workers and purge CacheStorage on preview/dev run.app domains so they never serve stale HTML/JS
         try {
           if (typeof location !== 'undefined' && (location.hostname.indexOf('run.app') !== -1 || location.hostname === 'localhost') && 'serviceWorker' in navigator) {
+            var hadController = Boolean(navigator.serviceWorker.controller);
             navigator.serviceWorker.getRegistrations().then(function(regs) {
-              regs.forEach(function(reg) { reg.unregister().catch(function(){}); });
+              if (regs && regs.length > 0) {
+                Promise.all(regs.map(function(reg) { return reg.unregister().catch(function(){}); })).then(function() {
+                  if ('caches' in window) {
+                    caches.keys().then(function(ks) {
+                      return Promise.all(ks.map(function(k) { return caches.delete(k); }));
+                    }).finally(function() {
+                      if (hadController) {
+                        var swKey = 'bomis_sw_purged_reload';
+                        if (!sessionStorage.getItem(swKey)) {
+                          sessionStorage.setItem(swKey, '1');
+                          window.location.reload();
+                        }
+                      }
+                    });
+                  }
+                });
+              }
             }).catch(function(){});
           }
         } catch(e) {}

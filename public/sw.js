@@ -1,5 +1,5 @@
 // Birla Open Minds Progressive Web App Service Worker
-const CACHE_NAME = 'bomis-pwa-cache-v4';
+const CACHE_NAME = 'bomis-pwa-cache-v5';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -9,7 +9,14 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(keys.map((k) => caches.delete(k)));
-    }).then(() => self.clients.claim())
+    }).then(() => self.clients.claim()).then(() => {
+      if (
+        self.location &&
+        (self.location.hostname.indexOf('-dev-') !== -1 || self.location.hostname === 'localhost')
+      ) {
+        return self.registration.unregister().catch(() => {});
+      }
+    })
   );
 });
 

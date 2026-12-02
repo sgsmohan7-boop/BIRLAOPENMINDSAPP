@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useMemo } from "react";
 import { 
   Mic, 
   Square, 
@@ -958,18 +958,19 @@ export default function AudioMeetingRecorder({
   const [recoveredSession, setRecoveredSession] = useState<RecoveredMeetingSession | null>(null);
   const recoveryIntervalRef = useRef<any>(null);
 
+  const hasExistingAudio = Boolean(existingAudio);
   // Check on mount for any interrupted meeting session in IndexedDB (only when no existing audio is already attached)
   useEffect(() => {
-    if (existingAudio) {
-      setRecoveredSession(null);
+    if (hasExistingAudio) {
+      setRecoveredSession(prev => (prev === null ? prev : null));
       return;
     }
     getActiveMeetingRecovery(enquiryNo).then(rec => {
-      if (rec && !existingAudio && !recordedAudioUrl) {
+      if (rec && !existingAudioRef.current && !recordedAudioUrlRef.current) {
         setRecoveredSession(rec);
       }
     }).catch(() => {});
-  }, [enquiryNo, existingAudio]);
+  }, [enquiryNo, hasExistingAudio]);
 
   // Live Audio Meter Decibels
   const [liveVolumeLevel, setLiveVolumeLevel] = useState<number>(0);
@@ -1024,15 +1025,27 @@ export default function AudioMeetingRecorder({
   const isMountedRef = useRef<boolean>(true);
   const [bgQueueSnapshot, setBgQueueSnapshot] = useState<BackgroundAudioQueueSnapshot | null>(null);
   const latestAudioRecordRef = useRef<CounsellingAudioRecord | null>(null);
+  const existingAudioRef = useRef(existingAudio);
+  existingAudioRef.current = existingAudio;
+  const onSaveAudioRef = useRef(onSaveAudio);
+  onSaveAudioRef.current = onSaveAudio;
+  const recordedAudioUrlRef = useRef<string | null>(recordedAudioUrl);
+  recordedAudioUrlRef.current = recordedAudioUrl;
+  const onRecordingStateChangeRef = useRef(onRecordingStateChange);
+  onRecordingStateChangeRef.current = onRecordingStateChange;
 
   useEffect(() => {
     isMountedRef.current = true;
     const unsubSnap = subscribeBackgroundAudioQueue((snap) => {
-      if (isMountedRef.current) setBgQueueSnapshot(snap);
+      if (!isMountedRef.current) return;
+      setBgQueueSnapshot(prev => {
+        if (prev && snap && JSON.stringify(prev) === JSON.stringify(snap)) return prev;
+        return snap;
+      });
     });
     const unsubDone = onBackgroundAudioComplete((res) => {
       if (!isMountedRef.current) return;
-      const cur = latestAudioRecordRef.current || existingAudio;
+      const cur = latestAudioRecordRef.current || existingAudioRef.current;
       if (!cur) return;
       const sameFile = (cur.fileName || "").toLowerCase() === (res.fileName || "").toLowerCase();
       const sameRec = (cur.id || "").toLowerCase() === (res.recordingId || "").toLowerCase();
@@ -1050,7 +1063,7 @@ export default function AudioMeetingRecorder({
         queuedBackgroundUpload: false
       };
       latestAudioRecordRef.current = updated;
-      onSaveAudio(updated);
+      onSaveAudioRef.current(updated);
 
       if (res.enhancedTranscript) {
         const parsed = parseDialogueTurnsFromSummary(res.enhancedTranscript);
@@ -1072,10 +1085,10 @@ export default function AudioMeetingRecorder({
   }, [isRecording]);
 
   useEffect(() => {
-    if (onRecordingStateChange) {
-      onRecordingStateChange({ isRecording, isProcessing });
+    if (onRecordingStateChangeRef.current) {
+      onRecordingStateChangeRef.current({ isRecording, isProcessing });
     }
-  }, [isRecording, isProcessing, onRecordingStateChange]);
+  }, [isRecording, isProcessing]);
 
   useEffect(() => {
     isPausedRef.current = isPaused;
@@ -1101,26 +1114,74 @@ export default function AudioMeetingRecorder({
   const totalWordsCaptured = dialogueTurns.reduce((acc, t) => acc + (t.text ? t.text.trim().split(/\s+/).length : 0), 0) + 
     (interimSpeechText ? interimSpeechText.trim().split(/\s+/).length : 0);
 
+  const existingAudioSig = existingAudio
+    ? [
+        existingAudio.id || "",
+        existingAudio.storageKey || "",
+        existingAudio.fileName || "",
+        existingAudio.driveFileUrl || "",
+        existingAudio.audioUrl || "",
+        existingAudio.audioData ? existingAudio.audioData.length : 0,
+        existingAudio.durationSeconds || 0,
+        existingAudio.parentLanguage || "",
+        existingAudio.conversationLanguageNotes || "",
+        existingAudio.meetingTextSummary || ""
+      ].join("|")
+    : "";
+
+  const memoizedExistingTranslation = useMemo(() => (
+    existingAudio?.translatedTranscript || (existingAudio?.translatedDialogueTurns && existingAudio.translatedDialogueTurns.length > 0) ? {
+      dialogueTurns: existingAudio.translatedDialogueTurns as any,
+      summary: existingAudio.translationSummary,
+      fullEnglishTranscript: existingAudio.translatedTranscript,
+      translatedAudioData: existingAudio.translatedAudioData,
+      translatedAudioMimeType: existingAudio.translatedAudioMimeType,
+    } : undefined
+  ), [
+    existingAudio?.translatedTranscript,
+    existingAudio?.translatedDialogueTurns,
+    existingAudio?.translationSummary,
+    existingAudio?.translatedAudioData,
+    existingAudio?.translatedAudioMimeType
+  ]);
+
   // Sync with existing audio if updated from outside or loaded from database / IndexedDB
   useEffect(() => {
     let active = true;
+    const currentAudio = existingAudioRef.current;
+    const updateAudioUrlCleanly = (nextUrl: string | null) => {
+      setRecordedAudioUrl(prev => {
+        if (prev === nextUrl) return prev;
+        if (prev && prev.startsWith("blob:") && prev !== nextUrl) {
+          try { URL.revokeObjectURL(prev); } catch {}
+        }
+        return nextUrl;
+      });
+    };
+
     const loadExistingAudio = async () => {
-      if (!existingAudio) {
-        setRecordedAudioUrl(null);
-        setRecordedBlob(null);
-        setDialogueTurns([]);
+      if (!currentAudio) {
+        updateAudioUrlCleanly(null);
+        setRecordedBlob(prev => (prev === null ? prev : null));
+        setDialogueTurns(prev => (prev.length === 0 ? prev : []));
         dialogueTurnsRef.current = [];
-        setRecordingSeconds(0);
+        setRecordingSeconds(prev => (prev === 0 ? prev : 0));
         recordingSecondsRef.current = 0;
-        setSaveSuccessMsg(null);
-        setErrorMessage(null);
+        setSaveSuccessMsg(prev => (prev === null ? prev : null));
+        setErrorMessage(prev => (prev === null ? prev : null));
         audioChunksRef.current = [];
         return;
       }
-      if (existingAudio.parentLanguage) setSelectedLanguage(existingAudio.parentLanguage);
-      if (existingAudio.conversationLanguageNotes) setConversationNotes(existingAudio.conversationLanguageNotes);
-      if (existingAudio.meetingTextSummary) {
-        const parsed = parseDialogueTurnsFromSummary(existingAudio.meetingTextSummary);
+      if (currentAudio.parentLanguage) {
+        const lang = currentAudio.parentLanguage;
+        setSelectedLanguage(prev => (prev === lang ? prev : lang));
+      }
+      if (currentAudio.conversationLanguageNotes) {
+        const notes = currentAudio.conversationLanguageNotes;
+        setConversationNotes(prev => (prev === notes ? prev : notes));
+      }
+      if (currentAudio.meetingTextSummary) {
+        const parsed = parseDialogueTurnsFromSummary(currentAudio.meetingTextSummary);
         if (parsed.length > 0 && dialogueTurnsRef.current.length === 0) {
           setDialogueTurns(parsed);
           dialogueTurnsRef.current = parsed;
@@ -1130,9 +1191,9 @@ export default function AudioMeetingRecorder({
       let srcUrl: string | null = null;
 
       // 1. Check local IndexedDB first for pristine recorded audio blob
-      if (existingAudio.storageKey || existingAudio.id) {
+      if (currentAudio.storageKey || currentAudio.id) {
         try {
-          const stored = await getAudioRecordingBlob(existingAudio.storageKey || existingAudio.id!);
+          const stored = await getAudioRecordingBlob(currentAudio.storageKey || currentAudio.id!);
           if (stored && active) {
             if (typeof stored === "string") {
               srcUrl = ensurePlayableAudioUrl(stored);
@@ -1147,23 +1208,23 @@ export default function AudioMeetingRecorder({
       }
 
       // 2. Check base64 audio data
-      if (!srcUrl && existingAudio.audioData && existingAudio.audioData.length > 50) {
-        srcUrl = ensurePlayableAudioUrl(existingAudio.audioData);
+      if (!srcUrl && currentAudio.audioData && currentAudio.audioData.length > 50) {
+        srcUrl = ensurePlayableAudioUrl(currentAudio.audioData);
       }
 
       // 3. Check Cloudflare R2 Bucket directly so cross-laptop edits also stream real audio
-      if (!srcUrl && (existingAudio.fileName || enquiryNo)) {
+      if (!srcUrl && (currentAudio.fileName || enquiryNo)) {
         try {
           const creds = loadR2Credentials();
-          if (existingAudio.fileName) {
-            const r2Blob = await getR2AudioBlobDirect(creds, existingAudio.fileName);
+          if (currentAudio.fileName) {
+            const r2Blob = await getR2AudioBlobDirect(creds, currentAudio.fileName);
             if (r2Blob && r2Blob.size > 100 && active) {
               srcUrl = URL.createObjectURL(r2Blob);
               setRecordedBlob(r2Blob);
             }
           }
           if (!srcUrl && active) {
-            const foundR2 = await findR2AudioUrl(creds, enquiryNo, existingAudio.fileName);
+            const foundR2 = await findR2AudioUrl(creds, enquiryNo, currentAudio.fileName);
             if (foundR2?.presignedUrl && active) {
               srcUrl = foundR2.presignedUrl;
             }
@@ -1174,20 +1235,20 @@ export default function AudioMeetingRecorder({
       }
 
       // 4. Check drive file url or server audio url
-      if (!srcUrl && existingAudio.driveFileUrl && !existingAudio.driveFileUrl.startsWith("blob:")) {
-        srcUrl = existingAudio.driveFileUrl;
+      if (!srcUrl && currentAudio.driveFileUrl && !currentAudio.driveFileUrl.startsWith("blob:")) {
+        srcUrl = currentAudio.driveFileUrl;
       }
-      if (!srcUrl && existingAudio.audioUrl && !existingAudio.audioUrl.startsWith("blob:")) {
-        srcUrl = existingAudio.audioUrl;
+      if (!srcUrl && currentAudio.audioUrl && !currentAudio.audioUrl.startsWith("blob:")) {
+        srcUrl = currentAudio.audioUrl;
       }
 
       // 5. Guarantee playable audio
       if (srcUrl && active) {
-        setRecordedAudioUrl(ensurePlayableAudioUrl(srcUrl));
+        updateAudioUrlCleanly(ensurePlayableAudioUrl(srcUrl));
       } else if (active) {
         const fallbackBlob = generateFallbackAudioBlob();
         const fallbackUrl = URL.createObjectURL(fallbackBlob);
-        setRecordedAudioUrl(fallbackUrl);
+        updateAudioUrlCleanly(fallbackUrl);
         setRecordedBlob(fallbackBlob);
       }
     };
@@ -1195,7 +1256,7 @@ export default function AudioMeetingRecorder({
     return () => {
       active = false;
     };
-  }, [existingAudio]);
+  }, [existingAudioSig, enquiryNo]);
 
   // Clean up timer and media stream on unmount
   useEffect(() => {
@@ -3148,7 +3209,7 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
   };
 
   return (
-    <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl p-5 space-y-4">
+    <div className="bg-gradient-to-br from-[#FFF9F2] via-white to-[#FFF4E8] dark:bg-slate-800/60 border border-[#F3C89B] dark:border-slate-700 rounded-2xl p-5 space-y-4">
       {/* CRASH RESILIENCE / INTERRUPTED MEETING RECOVERY BANNER */}
       {recoveredSession && (
         <div className="p-3.5 bg-gradient-to-r from-amber-500/15 via-orange-500/15 to-amber-500/10 border border-amber-500/40 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-amber-900 dark:text-amber-200 shadow-sm animate-in fade-in">
@@ -3185,25 +3246,25 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
           </div>
         </div>
       )}
-      {/* CARD HEADER - GEMINI AI VOICE STYLE */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-200/80 dark:border-slate-700/80 pb-3">
+      {/* CARD HEADER - LIGHT ORANGE & MAROON STYLE */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[#F3C89B]/80 dark:border-slate-700/80 pb-3">
         <div className="flex items-center gap-2.5">
           <div className={`w-10 h-10 rounded-2xl flex items-center justify-center text-white shadow-md ${
             isRecording 
-              ? "bg-gradient-to-tr from-rose-500 via-indigo-600 to-cyan-500 animate-pulse shadow-indigo-500/40" 
-              : "bg-gradient-to-tr from-indigo-600 via-purple-600 to-amber-500"
+              ? "bg-gradient-to-tr from-[#800020] via-[#EA580C] to-[#F59E0B] animate-pulse shadow-orange-500/40" 
+              : "bg-gradient-to-tr from-[#800020] via-[#B45309] to-[#EA580C]"
           }`}>
             <Sparkles size={20} className={isRecording ? "animate-spin" : ""} />
           </div>
           <div>
-            <h4 className="text-xs font-black uppercase text-slate-900 dark:text-white tracking-wider flex items-center gap-2">
+            <h4 className="text-xs font-black uppercase text-[#1C0D06] dark:text-white tracking-wider flex items-center gap-2">
               <span>Gemini AI Voice Conversation &amp; Transcribe</span>
-              <span className="px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[9px] font-bold flex items-center gap-1">
+              <span className="px-2 py-0.5 rounded-full bg-[#FFF0DB] dark:bg-orange-950 text-[#800020] dark:text-orange-300 border border-[#F3C89B] dark:border-orange-800 text-[9px] font-bold flex items-center gap-1">
                 <Bot size={11} />
                 Gemini Voice Mode
               </span>
             </h4>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="text-[11px] text-[#7C2D12] dark:text-slate-400 font-medium">
               Live speech converts directly into verbatim chat dialogue bubbles (Indian English &amp; Regional admissions dialogue).
             </p>
           </div>
@@ -3211,12 +3272,12 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
 
         <div className="flex items-center gap-2 flex-wrap">
           {/* Minimal corporate language dropdown - zero confusion */}
-          <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-xl text-xs">
-            <Languages size={13} className="text-indigo-600" />
+          <div className="flex items-center gap-1.5 bg-[#FFF6EC] dark:bg-slate-800 border border-[#F3C89B] dark:border-slate-700 px-2.5 py-1 rounded-xl text-xs">
+            <Languages size={13} className="text-[#800020]" />
             <select
               value={speechMode}
               onChange={(e) => handleSwitchSpeechMode(e.target.value as any)}
-              className="bg-transparent text-xs font-bold text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
+              className="bg-transparent text-xs font-bold text-[#2B1004] dark:text-slate-200 focus:outline-none cursor-pointer"
             >
               <option value="english_indian">🇮🇳 Indian English (Default)</option>
               <option value="bilingual_admissions">🌐 Smart Auto (Telugu + English)</option>
@@ -3248,7 +3309,7 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
             href={typeof window !== "undefined" ? window.location.href : "#"}
             target="_blank"
             rel="noopener noreferrer"
-            className="px-2.5 py-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-700 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:text-indigo-300 rounded-lg border border-indigo-200 dark:border-indigo-800 flex items-center gap-1 transition-all"
+            className="px-2.5 py-1 text-[11px] font-bold text-[#800020] hover:text-[#6B001A] bg-[#FFF5EB] hover:bg-[#FFE8CC] dark:bg-orange-950/40 dark:text-orange-300 rounded-lg border border-[#F3C89B] dark:border-orange-800 flex items-center gap-1 transition-all"
             title="Open in new window for direct unrestricted microphone access"
           >
             <ExternalLink size={12} />
@@ -3257,25 +3318,25 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
         </div>
       </div>
 
-      {/* 1-CLICK CORPORATE ADMISSIONS RECORDING STUDIO (WHEN IDLE - ZERO CONFUSION) */}
+      {/* 1-CLICK CORPORATE ADMISSIONS RECORDING STUDIO (LIGHT ORANGE & MAROON THEME) */}
       {!isRecording && !recordedAudioUrl && (
-        <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl p-5 border border-indigo-500/30 shadow-xl space-y-4">
+        <div className="bg-gradient-to-r from-[#FFF3E3] via-[#FFF8F0] to-[#FFFAF3] text-[#1C0D06] rounded-2xl p-5 border-2 border-[#F3C89B] border-l-4 border-l-[#800020] shadow-md space-y-4">
           <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
             <div className="space-y-1 text-center sm:text-left">
               <div className="flex items-center justify-center sm:justify-start gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span className="text-xs font-black uppercase tracking-wider text-emerald-400">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#800020] animate-pulse"></span>
+                <span className="text-xs font-black uppercase tracking-wider text-[#800020]">
                   Ready to Record
                 </span>
-                <span className="text-xs text-slate-400">•</span>
-                <span className="text-xs text-slate-300 font-medium">
+                <span className="text-xs text-[#D97706]">•</span>
+                <span className="text-xs text-[#9A3412] font-bold">
                   {studentName ? `Student: ${studentName}` : `Enquiry #${enquiryNo}`}
                 </span>
               </div>
-              <h3 className="text-base font-bold text-white">
+              <h3 className="text-base font-black text-[#800020]">
                 Admissions Meeting Voice Recording Studio
               </h3>
-              <p className="text-xs text-slate-300 max-w-lg">
+              <p className="text-xs text-[#4A1C07] font-medium max-w-lg">
                 1-Click voice recording. Spoken conversations are instantly captured and converted to verbatim dialogue text live as you speak.
               </p>
             </div>
@@ -3285,13 +3346,13 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
                 type="button"
                 onClick={startRecording}
                 disabled={isProcessing}
-                className="flex-1 sm:flex-initial px-6 py-3.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white rounded-xl text-sm font-black shadow-lg shadow-emerald-500/30 transition-all flex items-center justify-center gap-2.5 cursor-pointer active:scale-95"
+                className="flex-1 sm:flex-initial px-6 py-3.5 bg-gradient-to-r from-[#800020] to-[#C2410C] hover:from-[#6B001A] hover:to-[#9A3412] text-white rounded-xl text-sm font-black shadow-lg shadow-rose-950/20 transition-all flex items-center justify-center gap-2.5 cursor-pointer active:scale-95"
               >
                 <Mic size={18} />
                 <span>Start Recording</span>
               </button>
 
-              <label className="px-4 py-3 bg-white/10 hover:bg-white/15 border border-white/20 rounded-xl text-xs font-bold text-white transition-all flex items-center justify-center gap-2 cursor-pointer shrink-0" title="Attach an audio file from mobile/dictaphone">
+              <label className="px-4 py-3 bg-white hover:bg-[#FFF0DB] border border-[#F3C89B] rounded-xl text-xs font-bold text-[#800020] transition-all flex items-center justify-center gap-2 cursor-pointer shrink-0 shadow-2xs" title="Attach an audio file from mobile/dictaphone">
                 <Upload size={14} />
                 <span className="hidden md:inline">Attach File</span>
                 <input
@@ -3305,14 +3366,14 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
           </div>
 
           {/* Quick optional meeting agenda / focus line */}
-          <div className="pt-2 border-t border-white/10 flex items-center gap-2">
-            <FileText size={13} className="text-indigo-400 shrink-0" />
+          <div className="pt-2 border-t border-[#F3C89B]/80 flex items-center gap-2">
+            <FileText size={13} className="text-[#800020] shrink-0" />
             <input
               type="text"
               value={conversationNotes}
               onChange={(e) => setConversationNotes(e.target.value)}
               placeholder="Optional: Meeting agenda (e.g. CBSE Fee structure, Transport route, Term 1 books)..."
-              className="w-full bg-black/30 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-indigo-400"
+              className="w-full bg-white border border-[#E5B88B] rounded-lg px-3 py-1.5 text-xs font-medium text-[#1C0D06] placeholder-[#9A3412]/60 focus:outline-none focus:border-[#800020] focus:ring-2 focus:ring-[#800020]/15"
             />
           </div>
         </div>
@@ -3391,10 +3452,10 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
 
       {/* ACTIVE RECORDING STATE: POWERFUL 100% FREE VOICE-TO-TEXT STUDIO */}
       {isRecording && (
-        <div className="p-5 bg-gradient-to-b from-indigo-50/90 via-purple-50/40 to-slate-50 dark:from-indigo-950/40 dark:via-purple-950/20 dark:to-slate-900 border-2 border-indigo-500/80 dark:border-indigo-700 rounded-3xl flex flex-col space-y-5 animate-in fade-in shadow-xl">
+        <div className="p-5 bg-gradient-to-b from-[#FFF5EB] via-[#FFF9F2] to-white dark:from-indigo-950/40 dark:via-purple-950/20 dark:to-slate-900 border-2 border-[#800020]/60 dark:border-indigo-700 rounded-3xl flex flex-col space-y-5 animate-in fade-in shadow-xl">
           
           {/* TOP CONTROLS ROW: Waveform, Elapsed Timer & Stop/Pause Controls */}
-          <div className="flex flex-col lg:flex-row items-center justify-between gap-4 bg-white/90 dark:bg-slate-900/90 p-4 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 shadow-sm">
+          <div className="flex flex-col lg:flex-row items-center justify-between gap-4 bg-white/95 dark:bg-slate-900/90 p-4 rounded-2xl border border-[#F3C89B] dark:border-indigo-900/60 shadow-sm">
             <div className="flex items-center gap-4">
               <div className="relative">
                 <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 via-purple-600 to-cyan-500 text-white flex items-center justify-center shadow-lg">
@@ -4397,15 +4458,7 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
         counsellorName={counsellorName}
         parentLanguage={selectedLanguage}
         enquiryNo={enquiryNo}
-        existingTranslation={
-          existingAudio?.translatedTranscript || (existingAudio?.translatedDialogueTurns && existingAudio.translatedDialogueTurns.length > 0) ? {
-            dialogueTurns: existingAudio.translatedDialogueTurns as any,
-            summary: existingAudio.translationSummary,
-            fullEnglishTranscript: existingAudio.translatedTranscript,
-            translatedAudioData: existingAudio.translatedAudioData,
-            translatedAudioMimeType: existingAudio.translatedAudioMimeType,
-          } : undefined
-        }
+        existingTranslation={memoizedExistingTranslation}
         onSaveTranslation={(transData: AudioTranslationData) => {
           if (existingAudio) {
             const updatedAudio: CounsellingAudioRecord = {

@@ -4595,7 +4595,9 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
       : path.join(process.cwd(), "public", "sw.js");
     res.setHeader("Content-Type", "application/javascript");
     res.setHeader("Service-Worker-Allowed", "/");
-    res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
     res.sendFile(swPath);
   });
 
@@ -4772,13 +4774,19 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
 
       // Serve Vite-transformed index.html for all non-API navigation routes
       app.use("*", async (req, res, next) => {
-        if (req.path.startsWith("/api/")) return next();
+        const urlPath = (req.originalUrl || req.url || "").split("?")[0];
+        if (urlPath.startsWith("/api/") || urlPath.startsWith("/assets/")) {
+          return res.status(404).end();
+        }
         try {
           const indexPath = path.resolve(process.cwd(), "index.html");
           if (fs.existsSync(indexPath)) {
             let template = fs.readFileSync(indexPath, "utf-8");
             template = await viteDevServer.transformIndexHtml(req.originalUrl || "/", template);
-            return res.status(200).set({ "Content-Type": "text/html" }).send(template);
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+            res.setHeader("Pragma", "no-cache");
+            res.setHeader("Expires", "0");
+            return res.status(200).set({ "Content-Type": "text/html; charset=utf-8" }).send(template);
           }
           next();
         } catch (e: any) {
@@ -4788,6 +4796,7 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
           console.warn("Dev index.html transform warning:", e?.message || e);
           const rawIndex = path.resolve(process.cwd(), "index.html");
           if (fs.existsSync(rawIndex)) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
             return res.sendFile(rawIndex);
           }
           next(e);

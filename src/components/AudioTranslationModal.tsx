@@ -101,15 +101,27 @@ export default function AudioTranslationModal({
   const [translatedAudioUrl, setTranslatedAudioUrl] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastTranslationSigRef = useRef<string>("");
 
   // Initialize from existing translation if provided
   useEffect(() => {
     if (existingTranslation && existingTranslation.dialogueTurns && existingTranslation.dialogueTurns.length > 0) {
-      setTranslation(existingTranslation);
-      if (existingTranslation.translatedAudioData) {
-        setTranslatedAudioUrl(`data:${existingTranslation.translatedAudioMimeType || "audio/wav"};base64,${existingTranslation.translatedAudioData}`);
+      const sig = JSON.stringify({
+        turns: existingTranslation.dialogueTurns,
+        summary: existingTranslation.summary || "",
+        full: existingTranslation.fullEnglishTranscript || "",
+        audioLen: existingTranslation.translatedAudioData?.length || 0,
+        mime: existingTranslation.translatedAudioMimeType || ""
+      });
+      if (lastTranslationSigRef.current !== sig) {
+        lastTranslationSigRef.current = sig;
+        setTranslation(existingTranslation);
+        if (existingTranslation.translatedAudioData) {
+          const nextUrl = `data:${existingTranslation.translatedAudioMimeType || "audio/wav"};base64,${existingTranslation.translatedAudioData}`;
+          setTranslatedAudioUrl(prev => (prev === nextUrl ? prev : nextUrl));
+        }
       }
-    } else if (isOpen && !translation) {
+    } else if (isOpen && !translation && !isTranslating && !errorMsg) {
       handleTranslate();
     }
   }, [isOpen, existingTranslation]);

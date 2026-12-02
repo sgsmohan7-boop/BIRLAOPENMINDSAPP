@@ -38,7 +38,8 @@ import {
   Languages,
   Users,
   Send,
-  Ban
+  Ban,
+  Home
 } from "lucide-react";
 import { CounsellingEnquiry, CounsellingAudioRecord, AdmissionStatus, CounsellorAccount } from "../types";
 import { normalizeCounsellorIdentity, isObsoleteOrDuplicateCounsellorAccount } from "../utils/counsellorNormalizer";
@@ -261,6 +262,7 @@ export default function ManagementAudioDesk({
   const getAdmissionStatusBadgeClass = (status?: string) => {
     switch (status) {
       case "Not Interested":
+      case "Admission Cancelled":
         return "bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border-rose-300 dark:border-rose-800";
       case "Follow-up Required":
         return "bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300 dark:border-amber-800";
@@ -270,6 +272,8 @@ export default function ManagementAudioDesk({
         return "bg-blue-100 text-blue-800 dark:bg-blue-950/80 dark:text-blue-300 border-blue-300 dark:border-blue-800";
       case "Entrance Test Required":
         return "bg-purple-100 text-purple-800 dark:bg-purple-950/80 dark:text-purple-300 border-purple-300 dark:border-purple-800";
+      case "Open Enquiry":
+        return "bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 border-sky-300 dark:border-sky-800";
       case "Interested":
         return "bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300 dark:border-amber-800";
       default:
@@ -288,7 +292,9 @@ export default function ManagementAudioDesk({
 
     const counts: Record<string, number> = {
       ALL: baseList.length,
+      "Open Enquiry": 0,
       "Not Interested": 0,
+      "Admission Cancelled": 0,
       "Follow-up Required": 0,
       "Admission Confirmed": 0,
       "Application Taken": 0,
@@ -296,7 +302,7 @@ export default function ManagementAudioDesk({
     };
 
     baseList.forEach(e => {
-      let status = e.admissionStatus || "Follow-up Required";
+      let status = e.admissionStatus || "Open Enquiry";
       if (status === "Interested") {
         status = "Follow-up Required";
       }
@@ -344,7 +350,7 @@ export default function ManagementAudioDesk({
 
       let matchAdmissionStatus = true;
       if (filterAdmissionStatus !== "ALL") {
-        let curStatus = e.admissionStatus || "Follow-up Required";
+        let curStatus = e.admissionStatus || "Open Enquiry";
         if (curStatus === "Interested") curStatus = "Follow-up Required";
         matchAdmissionStatus = curStatus === filterAdmissionStatus;
       }
@@ -439,12 +445,26 @@ export default function ManagementAudioDesk({
   const [transcriptSearch, setTranscriptSearch] = useState<string>("");
   const [transcriptTab, setTranscriptTab] = useState<"dialogue" | "notes">("dialogue");
 
+  const activeAudioRec = activeEnquiry?.audioRecording;
+  const activeAudioSig = activeAudioRec
+    ? [
+        activeEnquiry?.id || "",
+        activeEnquiry?.enquiryNo || "",
+        activeAudioRec.id || "",
+        activeAudioRec.storageKey || "",
+        activeAudioRec.fileName || "",
+        activeAudioRec.audioUrl || "",
+        activeAudioRec.driveFileUrl || "",
+        activeAudioRec.audioData ? activeAudioRec.audioData.length : 0
+      ].join("|")
+    : (activeEnquiry?.id || "");
+
   // Resolve audio blob url from IndexedDB or memory so Manager can play effortlessly
   React.useEffect(() => {
     let active = true;
     const resolveAudio = async () => {
       if (!activeEnquiry?.audioRecording) {
-        setResolvedAudioUrl(null);
+        setResolvedAudioUrl(prev => (prev === null ? prev : null));
         return;
       }
       const rec = activeEnquiry.audioRecording;
@@ -552,7 +572,7 @@ export default function ManagementAudioDesk({
     return () => {
       active = false;
     };
-  }, [activeEnquiry?.id, activeEnquiry?.audioRecording]);
+  }, [activeAudioSig]);
 
   // Keep HTML5 audio element synced & loaded whenever resolved audio URL changes
   React.useEffect(() => {
@@ -1062,69 +1082,63 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT COACHING ONLY
 
   return (
     <div className="space-y-6">
-      {/* Top Header Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 rounded-2xl border border-slate-800 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            {onBackToHome && (
+      {/* Top Header Banner - Light Orange & White Corporate */}
+      <div className="bg-gradient-to-r from-[#FFF5EB] via-[#FFFBF6] to-[#FFFFFF] dark:from-slate-900 dark:via-slate-900 dark:to-slate-900 text-[#1F2937] dark:text-white p-5 sm:p-6 rounded-2xl border border-[#FED7AA] dark:border-slate-800 border-l-4 border-l-[#EA580C] shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="space-y-1.5">
+          {onBackToHome && (
+            <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
                 onClick={onBackToHome}
-                className="px-3.5 py-1.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-white font-black rounded-xl text-xs transition-all flex items-center gap-1.5 shadow-md border border-amber-400/40 cursor-pointer mr-1 active:scale-95"
+                className="px-3.5 py-1.5 bg-[#FFEDD5] hover:bg-[#FED7AA] dark:bg-orange-950/60 dark:hover:bg-orange-900/60 text-[#9A3412] dark:text-orange-200 font-bold rounded-xl text-xs transition-all flex items-center gap-1.5 shadow-2xs border border-[#FDBA74] dark:border-orange-800 cursor-pointer active:scale-95"
                 title="Return directly to Counsellor Home Page"
               >
-                <span className="text-sm">🏠</span>
+                <Home size={14} className="text-[#C2410C] dark:text-orange-300" />
                 <span>Back to Counsellor Home</span>
               </button>
-            )}
-            <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 text-xs font-black tracking-wider uppercase border border-indigo-500/30">
-              🎧 Executive Command Desk
-            </span>
-            <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-bold border border-emerald-500/30">
-              Zero Cloud Quota Storage
-            </span>
-          </div>
-          <h2 className="text-xl md:text-2xl font-black tracking-tight">
-            Parent Counselling Audio & Quality Audit Portal
+            </div>
+          )}
+          <h2 className="text-xl md:text-2xl font-black tracking-tight text-[#1F2937] dark:text-white">
+            Parent Counselling Audio &amp; Quality Audit Portal
           </h2>
-          <p className="text-xs text-slate-400 max-w-2xl">
+          <p className="text-xs text-[#4B5563] dark:text-slate-400 max-w-2xl">
             Listen to recorded in-person parent meetings, review admission conversations, verify fee discussions, and submit executive coaching ratings.
           </p>
         </div>
 
-        {/* 4 Stat Metric Boxes + Conversation Ratio Box (Clean Row) */}
+        {/* 4 Stat Metric Boxes + Conversation Ratio Box (Clean Light Orange & White Row) */}
         <div className="flex items-center gap-2 flex-wrap">
           {/* Box 1: Total */}
-          <div className="bg-white/5 border border-white/10 px-3 py-2 rounded-xl text-center min-w-[72px]">
-            <p className="text-[10px] uppercase font-bold text-slate-400">Total</p>
-            <p className="text-base font-black text-white">{stats.total}</p>
+          <div className="bg-white dark:bg-slate-800 border border-[#FED7AA] dark:border-slate-700 px-3 py-2 rounded-xl text-center min-w-[72px] shadow-2xs">
+            <p className="text-[10px] uppercase font-bold text-[#6B7280] dark:text-slate-400">Total</p>
+            <p className="text-base font-black text-[#1F2937] dark:text-white">{stats.total}</p>
           </div>
 
           {/* Box 2: Duration */}
-          <div className="bg-white/5 border border-white/10 px-3 py-2 rounded-xl text-center min-w-[76px]">
-            <p className="text-[10px] uppercase font-bold text-slate-400">Duration</p>
-            <p className="text-base font-black text-indigo-300">{stats.totalDuration}</p>
+          <div className="bg-white dark:bg-slate-800 border border-[#FED7AA] dark:border-slate-700 px-3 py-2 rounded-xl text-center min-w-[76px] shadow-2xs">
+            <p className="text-[10px] uppercase font-bold text-[#6B7280] dark:text-slate-400">Duration</p>
+            <p className="text-base font-black text-[#C2410C] dark:text-orange-300">{stats.totalDuration}</p>
           </div>
 
           {/* Box 3: Audited */}
-          <div className="bg-white/5 border border-white/10 px-3 py-2 rounded-xl text-center min-w-[72px]">
-            <p className="text-[10px] uppercase font-bold text-slate-400">Audited</p>
-            <p className="text-base font-black text-emerald-400">{stats.reviewedCount}</p>
+          <div className="bg-white dark:bg-slate-800 border border-[#A7F3D0] dark:border-slate-700 px-3 py-2 rounded-xl text-center min-w-[72px] shadow-2xs">
+            <p className="text-[10px] uppercase font-bold text-[#6B7280] dark:text-slate-400">Audited</p>
+            <p className="text-base font-black text-[#0F6E6A] dark:text-emerald-400">{stats.reviewedCount}</p>
           </div>
 
           {/* Box 4: Pending */}
-          <div className="bg-white/5 border border-white/10 px-3 py-2 rounded-xl text-center min-w-[72px]">
-            <p className="text-[10px] uppercase font-bold text-slate-400">Pending</p>
-            <p className="text-base font-black text-amber-400">{stats.pendingCount}</p>
+          <div className="bg-white dark:bg-slate-800 border border-[#FDE68A] dark:border-slate-700 px-3 py-2 rounded-xl text-center min-w-[72px] shadow-2xs">
+            <p className="text-[10px] uppercase font-bold text-[#6B7280] dark:text-slate-400">Pending</p>
+            <p className="text-base font-black text-[#D97706] dark:text-amber-400">{stats.pendingCount}</p>
           </div>
 
           {/* Box 5: Conversation Ratio */}
-          <div className="bg-gradient-to-r from-amber-500/20 via-orange-500/15 to-indigo-500/20 border border-amber-500/40 px-3.5 py-2 rounded-xl text-center min-w-[110px] shadow-xs">
-            <p className="text-[10px] uppercase font-bold text-amber-300 flex items-center justify-center gap-1">
+          <div className="bg-[#FFF7ED] dark:bg-amber-950/30 border border-[#FDBA74] dark:border-amber-700 px-3.5 py-2 rounded-xl text-center min-w-[110px] shadow-2xs">
+            <p className="text-[10px] uppercase font-bold text-[#9A3412] dark:text-amber-300 flex items-center justify-center gap-1">
               <span>Conversation Ratio</span>
             </p>
-            <p className="text-base font-black text-amber-200">
-              {stats.talkRatio} <span className="text-[10px] font-bold text-emerald-400 ml-0.5">({stats.conversationRatio})</span>
+            <p className="text-base font-black text-[#C2410C] dark:text-amber-200">
+              {stats.talkRatio} <span className="text-[10px] font-bold text-[#0F6E6A] dark:text-emerald-400 ml-0.5">({stats.conversationRatio})</span>
             </p>
           </div>
         </div>
@@ -1347,9 +1361,11 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT COACHING ONLY
                   title="Filter by Parent Admission Decision Status"
                 >
                   <option value="ALL">All Admission Status ({admissionStatusCounts["ALL"]})</option>
+                  <option value="Open Enquiry">📂 Open Enquiry ({admissionStatusCounts["Open Enquiry"]})</option>
                   <option value="Not Interested">🚫 Not Interested ({admissionStatusCounts["Not Interested"]})</option>
                   <option value="Follow-up Required">🔄 Follow-up Required ({admissionStatusCounts["Follow-up Required"]})</option>
                   <option value="Admission Confirmed">🎉 Admission Confirmed ({admissionStatusCounts["Admission Confirmed"]})</option>
+                  <option value="Admission Cancelled">✖ Admission Cancelled ({admissionStatusCounts["Admission Cancelled"]})</option>
                   <option value="Application Taken">📝 Application Taken ({admissionStatusCounts["Application Taken"]})</option>
                   <option value="Entrance Test Required">🎓 Entrance Test ({admissionStatusCounts["Entrance Test Required"]})</option>
                 </select>

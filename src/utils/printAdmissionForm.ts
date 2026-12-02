@@ -16,7 +16,8 @@ export const ADMISSION_STATUS_LIST = [
   "Application Taken",
   "Entrance Test Required",
   "Admission Confirmed",
-  "Not Interested"
+  "Not Interested",
+  "Admission Cancelled"
 ];
 
 /**

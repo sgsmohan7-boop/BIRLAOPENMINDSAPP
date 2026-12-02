@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import { 
   FileText, 
   PlusCircle, 
@@ -61,7 +61,11 @@ import {
   Zap,
   FolderArchive,
   Upload,
-  XCircle
+  XCircle,
+  Home,
+  Inbox,
+  Target,
+  TrendingUp
 } from "lucide-react";
 import AudioMeetingRecorder, {
   isRawTranscriptBoilerplate,
@@ -79,6 +83,7 @@ import WhatsAppMessageModal from "./WhatsAppMessageModal";
 import { 
   CounsellingEnquiry, 
   AdmissionStatus, 
+  EntranceTestResult,
   getNextEnquiryNo, 
   getNextOnlineEnquiryNo,
   recordHighestOnlineEnquiryNumber,
@@ -119,6 +124,18 @@ import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPending
 import { printOfficialAdmissionForm } from "../utils/printAdmissionForm";
 import { normalizeCounsellorIdentity } from "../utils/counsellorNormalizer";
 import { synthesizeAndMergeEnquiries, formatCanonicalEnquiryNo, extractEnquirySerialNum, isSameStudentRecord, compareEnquiriesBySerial } from "../utils/enquirySynthesis";
+import {
+  GRADE_CONFIGS,
+  TargetsByYear,
+  buildDefaultTargetsForYear,
+  buildInitialTargetsByYear,
+  exportAdmissionTargetsPDF,
+  isGradeMatch,
+  loadSavedAcademicYears,
+  mergeAcademicYearsList,
+  shortYearLabel,
+  subscribeAdmissionTargets
+} from "../utils/admissionTargets";
 
 function getParentEntryStatusRank(status?: string): number {
   if (status === "dismissed") return 3;
@@ -240,10 +257,9 @@ interface CounsellingPortalProps {
 }
 
 const CLASS_OPTIONS = [
-  "Playgroup",
-  "Nursery",
-  "PP1 (LKG)",
-  "PP2 (UKG)",
+  "LY2 (NURSERY)",
+  "LY3 (LKG)",
+  "LY4 (UKG)",
   "Grade 1",
   "Grade 2",
   "Grade 3",
@@ -254,11 +270,22 @@ const CLASS_OPTIONS = [
   "Grade 8",
   "Grade 9",
   "Grade 10",
-  "Grade 11 (Science)",
-  "Grade 11 (Commerce)",
-  "Grade 12 (Science)",
-  "Grade 12 (Commerce)"
+  "Grade 11 - MPC",
+  "Grade 11 - BiPC",
+  "Grade 11 - MEC",
+  "Grade 11 - CEC",
+  "Grade 12"
 ];
+
+const matchesClassFilter = (itemClass: string | undefined, selectedClass: string): boolean => {
+  if (selectedClass === "ALL") return true;
+  if (itemClass === selectedClass) return true;
+  if (selectedClass === "LY2 (NURSERY)" && (itemClass === "Nursery" || itemClass === "LY2(NURSERY)")) return true;
+  if (selectedClass === "LY3 (LKG)" && itemClass === "PP1 (LKG)") return true;
+  if (selectedClass === "LY4 (UKG)" && itemClass === "PP2 (UKG)") return true;
+  if (selectedClass === "Grade 12" && (itemClass === "Grade 12 (Science)" || itemClass === "Grade 12 (Commerce)")) return true;
+  return false;
+};
 
 const SOURCES = [
   "Google/Online",
@@ -270,20 +297,23 @@ const SOURCES = [
 ];
 
 const STATUS_CONFIG: Record<AdmissionStatus, { label: string; bg: string; text: string; border: string }> = {
+  "Open Enquiry": { label: "Open Enquiry", bg: "bg-sky-50 dark:bg-sky-900/30", text: "text-sky-700 dark:text-sky-300", border: "border-sky-300 dark:border-sky-700" },
   "Interested": { label: "Follow-up Required", bg: "bg-orange-50 dark:bg-orange-900/30", text: "text-orange-700 dark:text-orange-300", border: "border-orange-300 dark:border-orange-700" },
   "Follow-up Required": { label: "Follow-up Required", bg: "bg-orange-50 dark:bg-orange-900/30", text: "text-orange-700 dark:text-orange-300", border: "border-orange-300 dark:border-orange-700" },
   "Application Taken": { label: "Application Taken", bg: "bg-amber-50 dark:bg-amber-900/30", text: "text-amber-700 dark:text-amber-300", border: "border-amber-300 dark:border-amber-700" },
   "Entrance Test Required": { label: "Entrance Test Required", bg: "bg-purple-50 dark:bg-purple-900/30", text: "text-purple-700 dark:text-purple-300", border: "border-purple-300 dark:border-purple-700" },
   "Admission Confirmed": { label: "Admission Confirmed", bg: "bg-emerald-50 dark:bg-emerald-900/30", text: "text-emerald-700 dark:text-emerald-300", border: "border-emerald-300 dark:border-emerald-700" },
-  "Not Interested": { label: "Not Interested", bg: "bg-slate-100 dark:bg-slate-800", text: "text-slate-600 dark:text-slate-400", border: "border-slate-300 dark:border-slate-700" }
+  "Not Interested": { label: "Not Interested", bg: "bg-slate-100 dark:bg-slate-800", text: "text-slate-600 dark:text-slate-400", border: "border-slate-300 dark:border-slate-700" },
+  "Admission Cancelled": { label: "Admission Cancelled", bg: "bg-rose-50 dark:bg-rose-900/30", text: "text-rose-700 dark:text-rose-300", border: "border-rose-300 dark:border-rose-700" }
 };
 
 export const FORM_STATUS_OPTIONS: AdmissionStatus[] = [
+  "Open Enquiry",
   "Follow-up Required",
-  "Application Taken",
   "Entrance Test Required",
   "Admission Confirmed",
-  "Not Interested"
+  "Not Interested",
+  "Admission Cancelled"
 ];
 
 // Pure date utility functions accessible throughout CounsellingPortal module
@@ -520,8 +550,8 @@ export default function CounsellingPortal({
     });
   }, []);
 
-  // 5 KPI Metric Cards Date-Wise Drill-Down State
-  type MetricCardType = "total" | "entrance" | "followup" | "confirmed" | "notInterested";
+  // 6 KPI Metric Cards Date-Wise Drill-Down State
+  type MetricCardType = "total" | "open" | "entrance" | "followup" | "confirmed" | "notInterested";
   const [selectedMetricCard, setSelectedMetricCard] = useState<MetricCardType | null>(null);
   const [metricDatePreset, setMetricDatePreset] = useState<"all" | "today" | "yesterday" | "last7" | "last30" | "thisMonth">("all");
   const [metricSingleDate, setMetricSingleDate] = useState<string>("");
@@ -541,7 +571,7 @@ export default function CounsellingPortal({
     if (Array.isArray(parentSelfEntriesProp) && (parentSelfEntriesProp.length > 0 || firestoreParentsSyncedRef.current)) {
       const authoritative = filterNonDeletedParentEntries(deduplicateParentEntries(parentSelfEntriesProp, true));
       saveParentSelfEntries(authoritative);
-      setParentSelfEntries(authoritative);
+      setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(authoritative) ? prev : authoritative));
     }
   }, [parentSelfEntriesProp, filterNonDeletedParentEntries]);
 
@@ -632,16 +662,21 @@ export default function CounsellingPortal({
 
   React.useEffect(() => {
     if (counsellorAccounts && counsellorAccounts.length > 0) {
-      setLocalAccounts(mergeWithDefaultCounsellorAccounts(counsellorAccounts));
+      const next = mergeWithDefaultCounsellorAccounts(counsellorAccounts);
+      setLocalAccounts(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     }
   }, [counsellorAccounts]);
 
   React.useEffect(() => {
+    const updateAccountsIfChanged = (next: CounsellorAccount[]) => {
+      setLocalAccounts(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+    };
+
     const handleCounsellorSync = (e?: any) => {
       if (e?.detail && Array.isArray(e.detail)) {
-        setLocalAccounts(mergeWithDefaultCounsellorAccounts(e.detail));
+        updateAccountsIfChanged(mergeWithDefaultCounsellorAccounts(e.detail));
       } else {
-        setLocalAccounts(loadCounsellorAccounts());
+        updateAccountsIfChanged(loadCounsellorAccounts());
       }
     };
 
@@ -654,9 +689,9 @@ export default function CounsellingPortal({
         channel.onmessage = (event) => {
           if (event.data?.type === "COUNSELLORS_SYNC") {
             if (Array.isArray(event.data.accounts)) {
-              setLocalAccounts(mergeWithDefaultCounsellorAccounts(event.data.accounts));
+              updateAccountsIfChanged(mergeWithDefaultCounsellorAccounts(event.data.accounts));
             } else {
-              setLocalAccounts(loadCounsellorAccounts());
+              updateAccountsIfChanged(loadCounsellorAccounts());
             }
           }
         };
@@ -672,7 +707,7 @@ export default function CounsellingPortal({
           (items) => {
             if (Array.isArray(items) && items.length > 0) {
               const merged = mergeWithDefaultCounsellorAccounts(items);
-              setLocalAccounts(merged);
+              updateAccountsIfChanged(merged);
               saveCounsellorAccounts(merged);
             }
           },
@@ -693,7 +728,7 @@ export default function CounsellingPortal({
           if (json.success && Array.isArray(json.accounts?.counsellors)) {
             const extraDeleted = Array.isArray(json.accounts.deletedCounsellors) ? json.accounts.deletedCounsellors : [];
             const merged = mergeWithDefaultCounsellorAccounts(json.accounts.counsellors, extraDeleted);
-            setLocalAccounts(merged);
+            updateAccountsIfChanged(merged);
             saveCounsellorAccounts(merged);
           }
         }
@@ -911,6 +946,17 @@ export default function CounsellingPortal({
   const [reschedulingEnquiry, setReschedulingEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [rescheduleCustomDate, setRescheduleCustomDate] = useState<string>("");
   const [rescheduleNote, setRescheduleNote] = useState<string>("");
+  const [rescheduleAmountPaid, setRescheduleAmountPaid] = useState<string>("");
+  const [confirmingEnquiry, setConfirmingEnquiry] = useState<CounsellingEnquiry | null>(null);
+  const [confirmRemarks, setConfirmRemarks] = useState<string>("");
+  const [confirmAmountPaid, setConfirmAmountPaid] = useState<string>("");
+  const [notInterestedEnquiry, setNotInterestedEnquiry] = useState<CounsellingEnquiry | null>(null);
+  const [notInterestedReason, setNotInterestedReason] = useState<string>("Opted for another school");
+  const [testResultEnquiry, setTestResultEnquiry] = useState<CounsellingEnquiry | null>(null);
+  const [testResultDateYmd, setTestResultDateYmd] = useState<string>("");
+  const [testResultMarks, setTestResultMarks] = useState<string>("");
+  const [testResultOutcome, setTestResultOutcome] = useState<EntranceTestResult>("Qualified / Passed");
+  const [testResultFeedback, setTestResultFeedback] = useState<string>("");
 
   const toggleFollowUpHubCollapsed = () => {
     setIsFollowUpHubCollapsed(prev => {
@@ -1127,7 +1173,7 @@ export default function CounsellingPortal({
                       : deduplicateParentEntries(currentLocal, Boolean(firestoreParentsSyncedRef.current))
                   );
                   saveParentSelfEntries(authoritative);
-                  return authoritative;
+                  return JSON.stringify(currentLocal) === JSON.stringify(authoritative) ? prev : authoritative;
                 });
               }
             },
@@ -1152,7 +1198,7 @@ export default function CounsellingPortal({
               firestoreParentsSyncedRef.current = true;
               const authoritative = filterNonDeletedParentEntries(deduplicateParentEntries(serverEntries, true));
               saveParentSelfEntries(authoritative);
-              setParentSelfEntries(authoritative);
+              setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(authoritative) ? prev : authoritative));
               notifyParentEntriesChanged(authoritative);
             }
           } catch {}
@@ -1169,6 +1215,7 @@ export default function CounsellingPortal({
               let nextCombined: ParentSelfEntry[] | null = null;
               setParentSelfEntries(prev => {
                 const combined = deduplicateParentEntries([...(prev || []), ...json.entries]);
+                if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
                 saveParentSelfEntries(combined);
                 nextCombined = combined;
                 return combined;
@@ -1195,6 +1242,7 @@ export default function CounsellingPortal({
           let nextCombined: ParentSelfEntry[] | null = null;
           setParentSelfEntries(prev => {
             const combined = deduplicateParentEntries([incoming, ...(prev || [])], true);
+            if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
             saveParentSelfEntries(combined);
             nextCombined = combined;
             return combined;
@@ -1211,6 +1259,7 @@ export default function CounsellingPortal({
           const pool = [...(prev || []), ...localStored];
           if (incoming && incoming.id) pool.unshift(incoming);
           const combined = deduplicateParentEntries(pool);
+          if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
           saveParentSelfEntries(combined);
           nextCombined = combined;
           return combined;
@@ -1227,6 +1276,7 @@ export default function CounsellingPortal({
         let nextCombined: ParentSelfEntry[] | null = null;
         setParentSelfEntries(prev => {
           const combined = deduplicateParentEntries([...(prev || []), ...localStored]);
+          if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
           nextCombined = combined;
           return combined;
         });
@@ -1494,6 +1544,14 @@ export default function CounsellingPortal({
 
     return null;
   }, [activeDraft, parentSelfEntries, safeEnquiries, currentCounsellorClaimId]);
+
+  const lockedByPendingClaimProp = useMemo(() => (
+    pendingUnsavedClaim ? {
+      tokenLabel: pendingUnsavedClaim.tokenLabel,
+      studentName: pendingUnsavedClaim.studentLabel,
+      entryIds: pendingUnsavedClaim.entries.map(e => e.id)
+    } : null
+  ), [pendingUnsavedClaim]);
 
   const handleReleasePendingClaimedToken = async (
     targetClaim?: NonNullable<typeof pendingUnsavedClaim> | null
@@ -2083,8 +2141,8 @@ export default function CounsellingPortal({
       explainedTransportDetails: false,
       explainedSchoolRules: false,
       explainedActivitiesSports: false,
-      admissionStatus: "Follow-up Required",
-      followUpDate: getFutureDateDMY(7),
+      admissionStatus: "Open Enquiry",
+      followUpDate: "",
       counsellorId: currentCounsellorId,
       counsellorName: currentCounsellorName,
       parentSignatureRecorded: true,
@@ -2120,7 +2178,7 @@ export default function CounsellingPortal({
         onlineRefNo: isOnline ? draftNo2 : undefined,
         sourceParentEntryId: entry.id,
         studentName: entry.siblingDetails.studentName,
-        applyingForClass: entry.siblingDetails.applyingForClass || "PP1 (LKG)",
+        applyingForClass: entry.siblingDetails.applyingForClass || "LY3 (LKG)",
         dateOfBirth: entry.siblingDetails.dateOfBirth || "",
         gender: (entry.siblingDetails.gender === "Female" ? "Female" : "Male"),
         previousSchool: entry.siblingDetails.previousSchool || entry.previousSchool || "",
@@ -2252,7 +2310,7 @@ export default function CounsellingPortal({
       id: sibNo,
       enquiryNo: sibNo,
       studentName: "",
-      applyingForClass: "PP1 (LKG)",
+      applyingForClass: "LY3 (LKG)",
       dateOfBirth: "",
       gender: "Female",
       previousSchool: formData.previousSchool || "",
@@ -2261,7 +2319,7 @@ export default function CounsellingPortal({
       academicPerformance: "",
       strengths: "",
       areasNeedingSupport: "",
-      admissionStatus: formData.admissionStatus || "Follow-up Required",
+      admissionStatus: formData.admissionStatus || "Open Enquiry",
       isSibling: true,
       siblingEnquiryNo: formData.enquiryNo,
       siblingStudentName: formData.studentName || "Child 1",
@@ -2273,7 +2331,7 @@ export default function CounsellingPortal({
       isSibling: true,
       siblingEnquiryNo: sibNo,
       siblingStudentName: "Child 2",
-      siblingClass: "PP1 (LKG)"
+      siblingClass: "LY3 (LKG)"
     }));
     setSiblingFormData(sibData);
     setIsJointSiblingMode(true);
@@ -2416,8 +2474,8 @@ export default function CounsellingPortal({
       explainedTransportDetails: false,
       explainedSchoolRules: false,
       explainedActivitiesSports: false,
-      admissionStatus: "Follow-up Required",
-      followUpDate: getFutureDateDMY(7),
+      admissionStatus: "Open Enquiry",
+      followUpDate: "",
       counsellorId: currentCounsellorId,
       counsellorName: currentCounsellorName,
       parentSignatureRecorded: true,
@@ -2435,7 +2493,7 @@ export default function CounsellingPortal({
       enquiryNo: draftNo2,
       date: dateToday,
       studentName: entry2.studentName,
-      applyingForClass: entry2.applyingForClass || "PP1 (LKG)",
+      applyingForClass: entry2.applyingForClass || "LY3 (LKG)",
       academicYear: "2026-2027",
       dateOfBirth: entry2.dateOfBirth || "",
       gender: entry2.gender || "Female",
@@ -2466,8 +2524,8 @@ export default function CounsellingPortal({
       explainedTransportDetails: false,
       explainedSchoolRules: false,
       explainedActivitiesSports: false,
-      admissionStatus: "Follow-up Required",
-      followUpDate: getFutureDateDMY(7),
+      admissionStatus: "Open Enquiry",
+      followUpDate: "",
       counsellorId: currentCounsellorId,
       counsellorName: currentCounsellorName,
       parentSignatureRecorded: true,
@@ -2998,6 +3056,210 @@ export default function CounsellingPortal({
     return counsellorScopeEnquiries.filter(e => e.audioRecording && (e.audioRecording.audioData || e.audioRecording.storageKey || e.audioRecording.driveFileUrl || e.audioRecording.driveFileId)).length;
   }, [counsellorScopeEnquiries]);
 
+  // Live Management Targets & Campus Admission Count (synced via Firestore system_metadata/admission_targets)
+  const [isTargetModalOpen, setIsTargetModalOpen] = useState(false);
+  const [targetModalCategory, setTargetModalCategory] = useState<string>("ALL");
+  const [targetModalYear, setTargetModalYear] = useState<string>(() => {
+    const has2728 = safeEnquiries.some(e => (e.academicYear || "").trim() === "2027-2028");
+    if (has2728) return "2027-2028";
+    const has2627 = safeEnquiries.some(e => !e.academicYear || (e.academicYear || "").trim() === "2026-2027");
+    return has2627 ? "2026-2027" : "2027-2028";
+  });
+  const [academicYears, setAcademicYears] = useState<string[]>(() => {
+    const enqYears = safeEnquiries.map(e => (e.academicYear || "").trim()).filter(Boolean);
+    return loadSavedAcademicYears(enqYears);
+  });
+  const [targetsByYear, setTargetsByYear] = useState<TargetsByYear>(() => buildInitialTargetsByYear());
+  const [targetsSyncMeta, setTargetsSyncMeta] = useState<{ updatedAt?: number; updatedBy?: string }>({});
+
+  useEffect(() => {
+    return subscribeAdmissionTargets((merged, meta) => {
+      setTargetsByYear(merged);
+      setAcademicYears(prev =>
+        mergeAcademicYearsList(prev, meta?.academicYears, Object.keys(merged))
+      );
+      if (meta) setTargetsSyncMeta(meta);
+    });
+  }, []);
+
+  useEffect(() => {
+    const enqYears = safeEnquiries.map(e => (e.academicYear || "").trim()).filter(Boolean);
+    if (enqYears.length > 0) {
+      setAcademicYears(prev => {
+        const next = mergeAcademicYearsList(prev, enqYears);
+        return next.length === prev.length && next.every((v, i) => v === prev[i]) ? prev : next;
+      });
+    }
+  }, [safeEnquiries]);
+
+  const counsellorTargetTracker = useMemo(() => {
+    const yearBreakdown: Record<string, { total: number; confirmed: number }> = {
+      ALL: { total: safeEnquiries.length, confirmed: 0 }
+    };
+    academicYears.forEach(yr => {
+      yearBreakdown[yr] = { total: 0, confirmed: 0 };
+    });
+    safeEnquiries.forEach(enq => {
+      const yr = (enq.academicYear || "").trim() || "2026-2027";
+      if (!yearBreakdown[yr]) yearBreakdown[yr] = { total: 0, confirmed: 0 };
+      yearBreakdown[yr].total += 1;
+      if (enq.admissionStatus === "Admission Confirmed") {
+        yearBreakdown[yr].confirmed += 1;
+        yearBreakdown.ALL.confirmed += 1;
+      }
+    });
+
+    const activeTargetMap =
+      targetModalYear === "ALL"
+        ? targetsByYear[yearBreakdown["2027-2028"]?.total > 0 ? "2027-2028" : "2026-2027"] ||
+          buildDefaultTargetsForYear(yearBreakdown["2027-2028"]?.total > 0 ? "2027-2028" : "2026-2027")
+        : targetsByYear[targetModalYear] || buildDefaultTargetsForYear(targetModalYear);
+
+    const scopedCampusEnquiries = safeEnquiries.filter(enq => {
+      const enqYear = (enq.academicYear || "").trim() || "2026-2027";
+      return targetModalYear === "ALL" || enqYear === targetModalYear;
+    });
+
+    const scopedMyEnquiries = counsellorScopeEnquiries.filter(enq => {
+      const enqYear = (enq.academicYear || "").trim() || "2026-2027";
+      return targetModalYear === "ALL" || enqYear === targetModalYear;
+    });
+
+    const allRows = GRADE_CONFIGS.map(grade => {
+      const campusMatched = scopedCampusEnquiries.filter(enq => isGradeMatch(enq.applyingForClass, grade));
+      const myMatched = scopedMyEnquiries.filter(enq => isGradeMatch(enq.applyingForClass, grade));
+
+      const totalLeadsCount = campusMatched.length;
+      const admittedCount = campusMatched.filter(e => e.admissionStatus === "Admission Confirmed").length;
+      const myConfirmedCount = myMatched.filter(e => e.admissionStatus === "Admission Confirmed").length;
+      const cancelledCount = campusMatched.filter(e => e.admissionStatus === "Admission Cancelled").length;
+      const targetSeats = Number(
+        activeTargetMap[grade.id] ?? (targetModalYear === "2027-2028" ? grade.defaultTarget2728 : grade.defaultTargetOther)
+      );
+      const moreToGo = targetSeats - admittedCount;
+      const capacityPercent =
+        targetSeats > 0 ? Math.round((admittedCount / targetSeats) * 100) : admittedCount > 0 ? 100 : 0;
+
+      return {
+        ...grade,
+        targetSeats,
+        totalLeadsCount,
+        admittedCount,
+        myConfirmedCount,
+        cancelledCount,
+        moreToGo,
+        capacityPercent
+      };
+    });
+
+    const filteredRows =
+      targetModalCategory === "ALL"
+        ? allRows
+        : allRows.filter(r => r.category === targetModalCategory);
+
+    const totalLeads = filteredRows.reduce((s, r) => s + r.totalLeadsCount, 0);
+    const totalConfirmed = filteredRows.reduce((s, r) => s + r.admittedCount, 0);
+    const totalMyConfirmed = filteredRows.reduce((s, r) => s + r.myConfirmedCount, 0);
+    const totalTarget = filteredRows.reduce((s, r) => s + r.targetSeats, 0);
+    const totalCancelled = filteredRows.reduce((s, r) => s + r.cancelledCount, 0);
+    const totalMoreToGo = Math.max(0, totalTarget - totalConfirmed);
+    const overallPct = totalTarget > 0 ? Math.round((totalConfirmed / totalTarget) * 100) : 0;
+    const leadConversionPct = totalLeads > 0 ? Math.round((totalConfirmed / totalLeads) * 100) : 0;
+
+    const toolbarConfirmed = allRows.reduce((s, r) => s + r.admittedCount, 0);
+    const toolbarTarget = allRows.reduce((s, r) => s + r.targetSeats, 0);
+
+    return {
+      yearBreakdown,
+      rows: filteredRows,
+      totals: {
+        totalLeads,
+        totalConfirmed,
+        totalMyConfirmed,
+        totalTarget,
+        totalCancelled,
+        totalMoreToGo,
+        overallPct,
+        leadConversionPct
+      },
+      toolbarConfirmed,
+      toolbarTarget,
+      yearShort: shortYearLabel(targetModalYear)
+    };
+  }, [safeEnquiries, counsellorScopeEnquiries, targetsByYear, targetModalYear, targetModalCategory, academicYears]);
+
+  const handleExportCounsellorTargetCSV = () => {
+    const { yearShort, rows, totals } = counsellorTargetTracker;
+    const includeMine = userRole === "Counsellor";
+    const headers = [
+      "Grade",
+      "Category",
+      `${yearShort} Total Leads`,
+      `${yearShort} Campus Admission Count`,
+      ...(includeMine ? ["My Confirmed"] : []),
+      `Target for ${yearShort}`,
+      "More to go",
+      "Admission Cancelled",
+      "Achievement %"
+    ];
+    const csvRows = rows.map(r => [
+      `"${r.name}"`,
+      `"${r.category}"`,
+      r.totalLeadsCount,
+      r.admittedCount,
+      ...(includeMine ? [r.myConfirmedCount] : []),
+      r.targetSeats,
+      Math.max(0, r.moreToGo),
+      r.cancelledCount,
+      `${r.capacityPercent}%`
+    ]);
+    csvRows.push([
+      `"Total"`,
+      `"All"`,
+      totals.totalLeads,
+      totals.totalConfirmed,
+      ...(includeMine ? [totals.totalMyConfirmed] : []),
+      totals.totalTarget,
+      totals.totalMoreToGo,
+      totals.totalCancelled,
+      `${totals.overallPct}%`
+    ]);
+    const csv = [headers.join(","), ...csvRows.map(r => r.join(","))].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `BOMIS_Targets_AdmissionCount_${targetModalYear}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCounsellorTargetPDF = () => {
+    const { yearShort, rows, totals } = counsellorTargetTracker;
+    const includeMine = userRole === "Counsellor";
+    exportAdmissionTargetsPDF({
+      selectedYear: targetModalYear,
+      yearShort,
+      categoryLabel: targetModalCategory === "ALL" ? "All Grades" : targetModalCategory,
+      includeMyConfirmed: includeMine,
+      counsellorLabel:
+        userRole === "Counsellor"
+          ? `Counsellor Desk — ${activeCounsellor?.name || "Counsellor"}`
+          : "Counselling Department Overview",
+      rows: rows.map(r => ({
+        name: r.name,
+        totalLeads: r.totalLeadsCount,
+        admittedCount: r.admittedCount,
+        myConfirmedCount: r.myConfirmedCount,
+        targetSeats: r.targetSeats,
+        moreToGo: r.moreToGo,
+        cancelledCount: r.cancelledCount,
+        capacityPercent: r.capacityPercent
+      })),
+      totals
+    });
+  };
+
   // Form State
   const initialFormState = (): CounsellingEnquiry => {
     const today = new Date();
@@ -3048,8 +3310,8 @@ export default function CounsellingPortal({
       explainedTransportDetails: false,
       explainedSchoolRules: false,
       explainedActivitiesSports: false,
-      admissionStatus: "Follow-up Required",
-      followUpDate: getFutureDateDMY(7),
+      admissionStatus: "Open Enquiry",
+      followUpDate: "",
       counsellorId: defaultCounsellor.id,
       counsellorName: defaultCounsellor.name,
       parentSignatureRecorded: false,
@@ -3069,6 +3331,12 @@ export default function CounsellingPortal({
     isRecording: false,
     isProcessing: false
   });
+  const handleRecordingStateChange = React.useCallback((st: { isRecording: boolean; isProcessing: boolean }) => {
+    recorderStateRef.current = st;
+    setRecorderLiveState(prev =>
+      prev.isRecording === st.isRecording && prev.isProcessing === st.isProcessing ? prev : st
+    );
+  }, []);
   const formDataRef = React.useRef<CounsellingEnquiry>(formData);
   formDataRef.current = formData;
   const siblingFormDataRef = React.useRef<CounsellingEnquiry | null>(siblingFormData);
@@ -3291,6 +3559,29 @@ export default function CounsellingPortal({
     const alreadySavedSibling = (isJointSiblingMode && siblingFormData)
       ? safeEnquiries.find(e => matchesOwnRecord(e, siblingFormData))
       : undefined;
+
+    // Prevent confirming new admissions without entering Fee Amount Paid (> 0 numbers only)
+    const isAlreadyConfirmedInDb = alreadySaved?.admissionStatus === "Admission Confirmed";
+    if (formData.admissionStatus === "Admission Confirmed" && !isAlreadyConfirmedInDb) {
+      const enteredAmt = Number(formData.amountPaid || 0);
+      if (!Number.isFinite(enteredAmt) || enteredAmt <= 0) {
+        setDeleteToast("⚠️ Please enter Amount Paid (₹ > 0 numbers only) in Section 6 before confirming admission!");
+        setTimeout(() => setDeleteToast(null), 4500);
+        return;
+      }
+    }
+    if (isJointSiblingMode && siblingFormData) {
+      const isSibAlreadyConfirmed = alreadySavedSibling?.admissionStatus === "Admission Confirmed";
+      if (siblingFormData.admissionStatus === "Admission Confirmed" && !isSibAlreadyConfirmed) {
+        const sibAmt = Number(siblingFormData.amountPaid || 0);
+        if (!Number.isFinite(sibAmt) || sibAmt <= 0) {
+          setDeleteToast("⚠️ Please enter Amount Paid (₹ > 0 numbers only) for Child 2 before confirming sibling admission!");
+          setTimeout(() => setDeleteToast(null), 4500);
+          return;
+        }
+      }
+    }
+
     const isNew = !selectedEnquiry && !alreadySaved;
     const finalCounsellor = activeCounsellor || localAccounts.find(c => c.id === formData.counsellorId) || localAccounts[0];
     const assignedCounsellorId = userRole === "Counsellor" && activeCounsellor ? activeCounsellor.id : (formData.counsellorId || finalCounsellor.id);
@@ -3357,10 +3648,16 @@ export default function CounsellingPortal({
     const nextId = nextEnquiryNo;
 
     const nowTs = Date.now();
+    const isClosedStatus =
+      formData.admissionStatus === "Admission Confirmed" ||
+      formData.admissionStatus === "Not Interested" ||
+      formData.admissionStatus === "Admission Cancelled" ||
+      formData.admissionStatus === "Open Enquiry";
     const updated: CounsellingEnquiry = {
       ...formData,
       id: nextId,
       enquiryNo: nextEnquiryNo,
+      followUpDate: isClosedStatus ? "" : formData.followUpDate,
       counsellorId: assignedCounsellorId,
       counsellorName: assignedCounsellorName,
       updatedAt: new Date().toLocaleDateString(),
@@ -3468,7 +3765,17 @@ export default function CounsellingPortal({
         explainedActivitiesSports: updated.explainedActivitiesSports,
         transportRequired: siblingFormData.transportRequired !== undefined ? siblingFormData.transportRequired : updated.transportRequired,
         admissionStatus: siblingFormData.admissionStatus || updated.admissionStatus,
-        followUpDate: (applyFollowUpToSibling || !siblingFormData.followUpDate) ? updated.followUpDate : siblingFormData.followUpDate,
+        followUpDate:
+          (siblingFormData.admissionStatus || updated.admissionStatus) === "Admission Confirmed" ||
+          (siblingFormData.admissionStatus || updated.admissionStatus) === "Not Interested" ||
+          (siblingFormData.admissionStatus || updated.admissionStatus) === "Admission Cancelled" ||
+          (siblingFormData.admissionStatus || updated.admissionStatus) === "Open Enquiry"
+            ? ""
+            : (applyFollowUpToSibling || !siblingFormData.followUpDate)
+              ? updated.followUpDate
+              : siblingFormData.followUpDate,
+        followUpRemarks: siblingFormData.followUpRemarks !== undefined ? siblingFormData.followUpRemarks : updated.followUpRemarks,
+        amountPaid: siblingFormData.amountPaid,
         officeRemarks: updated.officeRemarks,
         parentSignatureRecorded: updated.parentSignatureRecorded,
         isSibling: true,
@@ -3697,10 +4004,8 @@ export default function CounsellingPortal({
 
   // Dynamic Academic Year breakdown across active counsellor/admin scope
   const academicYearOptions = useMemo(() => {
-    const counts = new Map<string, number>([
-      ["2026-2027", 0],
-      ["2027-2028", 0],
-    ]);
+    const counts = new Map<string, number>();
+    academicYears.forEach(yr => counts.set(yr, 0));
     counsellorScopeEnquiries.forEach(item => {
       const ay = (item.academicYear || "").trim() || "2026-2027";
       counts.set(ay, (counts.get(ay) || 0) + 1);
@@ -3708,7 +4013,7 @@ export default function CounsellingPortal({
     return Array.from(counts.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([year, count]) => ({ year, count }));
-  }, [counsellorScopeEnquiries]);
+  }, [counsellorScopeEnquiries, academicYears]);
 
   // Filtered list
   const filteredEnquiries = useMemo(() => {
@@ -3725,8 +4030,14 @@ export default function CounsellingPortal({
         item.previousSchool?.toLowerCase().includes(q) ||
         (item.walkInTokenNo && String(item.walkInTokenNo).includes(q));
 
-      const matchStatus = filterStatus === "ALL" || item.admissionStatus === filterStatus;
-      const matchClass = filterClass === "ALL" || item.applyingForClass === filterClass;
+      const matchStatus =
+        filterStatus === "ALL" ||
+        item.admissionStatus === filterStatus ||
+        (filterStatus === "Open Enquiry" &&
+          (item.admissionStatus === "Open Enquiry" ||
+            item.admissionStatus === "Application Taken" ||
+            !item.admissionStatus));
+      const matchClass = matchesClassFilter(item.applyingForClass, filterClass);
       const itemAcademicYear = (item.academicYear || "").trim() || "2026-2027";
       const matchAcademicYear = filterAcademicYear === "ALL" || itemAcademicYear === filterAcademicYear;
 
@@ -3761,7 +4072,7 @@ export default function CounsellingPortal({
     }).sort((a, b) => compareEnquiriesBySerial(a, b, enquirySerialSortOrder));
   }, [counsellorScopeEnquiries, searchQuery, filterStatus, filterChannel, filterClass, filterAcademicYear, filterAuditStatus, filterDate, enquirySerialSortOrder]);
 
-  // Statistics for active scope
+  // Statistics for active scope (100% mutually exclusive buckets summing to total)
   const stats = useMemo(() => {
     const total = counsellorScopeEnquiries.length;
     const confirmed = counsellorScopeEnquiries.filter(e => e.admissionStatus === "Admission Confirmed").length;
@@ -3769,9 +4080,18 @@ export default function CounsellingPortal({
     const testRequired = counsellorScopeEnquiries.filter(e => e.admissionStatus === "Entrance Test Required").length;
     const followUp = counsellorScopeEnquiries.filter(e => e.admissionStatus === "Follow-up Required" || e.admissionStatus === "Interested").length;
     const notInterested = counsellorScopeEnquiries.filter(e => e.admissionStatus === "Not Interested").length;
+    const openLeads = counsellorScopeEnquiries.filter(
+      e =>
+        e.admissionStatus !== "Admission Confirmed" &&
+        e.admissionStatus !== "Not Interested" &&
+        e.admissionStatus !== "Admission Cancelled" &&
+        e.admissionStatus !== "Entrance Test Required" &&
+        e.admissionStatus !== "Follow-up Required" &&
+        e.admissionStatus !== "Interested"
+    ).length;
     const needsAction = counsellorScopeEnquiries.filter(e => e.audioRecording?.reviewStatus === "Follow-up Required" && !e.audioRecording?.counsellorActionTaken).length;
 
-    return { total, confirmed, applicationTaken, testRequired, followUp, notInterested, needsAction };
+    return { total, openLeads, confirmed, applicationTaken, testRequired, followUp, notInterested, needsAction };
   }, [counsellorScopeEnquiries]);
 
   // Multi-Selection Handlers
@@ -3890,54 +4210,235 @@ export default function CounsellingPortal({
     };
   }, [followUpEnquiries]);
 
-  // 1-Click Action Handlers for Scheduled Follow-Ups
-  const handleQuickConfirmAdmission = async (enquiry: CounsellingEnquiry) => {
+  // 1-Click Action Handlers for Scheduled Follow-Ups (with Mandatory 2-Column Verification)
+  const handleQuickConfirmAdmission = async (enquiry: CounsellingEnquiry, remarksText: string, paidAmount: number) => {
+    const cleanRemarks = remarksText.trim();
+    const numericAmount = Math.round(Number(paidAmount) || 0);
+    if (!cleanRemarks) {
+      setDeleteToast("⚠️ Please enter Counsellor Remarks before confirming admission.");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      setDeleteToast("⚠️ Please enter Amount Paid (₹ > 0 numbers only) to confirm admission.");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
+
+    const todayStr = formatDMYFromDate(new Date());
+    const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const confirmLog: CounsellingFollowUpLog = {
+      id: `LOG-${Date.now()}`,
+      timestamp: `${todayStr} ${nowTime}`,
+      mode: "Phone Call",
+      counsellorName: activeCounsellor?.name || enquiry.counsellorName || "Admissions Counsellor",
+      notes: `Admission Confirmed • Amount Paid: ₹${numericAmount.toLocaleString("en-IN")} • ${cleanRemarks}`,
+      amountPaid: numericAmount,
+      sentiment: "Ready to Join"
+    };
+
+    const obsEntry = `[${todayStr} Follow-up Call]: Admission Confirmed | Amount Paid: ₹${numericAmount.toLocaleString("en-IN")} | Remarks: ${cleanRemarks}`;
     const updated: CounsellingEnquiry = {
       ...enquiry,
       admissionStatus: "Admission Confirmed",
+      followUpDate: "",
+      followUpRemarks: cleanRemarks,
+      amountPaid: numericAmount,
+      followUpLogs: [...(enquiry.followUpLogs || []), confirmLog],
       counsellorObservations: enquiry.counsellorObservations
-        ? `${enquiry.counsellorObservations}\n[${formatDMYFromDate(new Date())} Follow-up Call]: Parent confirmed admission.`
-        : `[${formatDMYFromDate(new Date())} Follow-up Call]: Parent confirmed admission.`,
-      updatedAt: formatDMYFromDate(new Date())
+        ? `${enquiry.counsellorObservations}\n${obsEntry}`
+        : obsEntry,
+      updatedAt: todayStr
     };
     onSaveEnquiry(updated);
-    setDeleteToast(`🎉 Admission Confirmed for ${enquiry.studentName} (${enquiry.enquiryNo})!`);
+    setConfirmingEnquiry(null);
+    setConfirmRemarks("");
+    setConfirmAmountPaid("");
+    setDeleteToast(`🎉 Admission Confirmed for ${enquiry.studentName} (${enquiry.enquiryNo}) • ₹${numericAmount.toLocaleString("en-IN")} recorded!`);
     setTimeout(() => setDeleteToast(null), 4000);
   };
 
   const handleQuickNotInterested = async (enquiry: CounsellingEnquiry) => {
-    const reason = prompt(`Reason for "Not Interested" for ${enquiry.studentName}? (e.g. Distance / High Fees / Opted for another school / Relocation)`, "Opted for another school") || "Not interested";
+    setNotInterestedEnquiry(enquiry);
+    setNotInterestedReason("Opted for another school");
+  };
+
+  const handleConfirmNotInterested = async (enquiry: CounsellingEnquiry, reasonInput: string) => {
+    const reason = reasonInput.trim() || "Not interested";
+    const todayStr = formatDMYFromDate(new Date());
     const updated: CounsellingEnquiry = {
       ...enquiry,
       admissionStatus: "Not Interested",
+      followUpDate: "",
+      followUpRemarks: reason,
       counsellorObservations: enquiry.counsellorObservations
-        ? `${enquiry.counsellorObservations}\n[${formatDMYFromDate(new Date())} Follow-up Call]: Marked Not Interested. Reason: ${reason}`
-        : `[${formatDMYFromDate(new Date())} Follow-up Call]: Marked Not Interested. Reason: ${reason}`,
-      updatedAt: formatDMYFromDate(new Date())
+        ? `${enquiry.counsellorObservations}\n[${todayStr} Quick Update]: Marked Not Interested. Reason: ${reason}`
+        : `[${todayStr} Quick Update]: Marked Not Interested. Reason: ${reason}`,
+      updatedAt: todayStr
     };
     onSaveEnquiry(updated);
+    setNotInterestedEnquiry(null);
+    setNotInterestedReason("");
     setDeleteToast(`Enquiry ${enquiry.enquiryNo} (${enquiry.studentName}) marked as Not Interested.`);
     setTimeout(() => setDeleteToast(null), 3500);
   };
 
-  const handleApplyReschedule = async (enquiry: CounsellingEnquiry, newDateDMY: string, note?: string) => {
-    if (!newDateDMY || !newDateDMY.trim()) {
-      alert("Please select or enter a valid reschedule date!");
+  const handleQuickMetricStatusChange = (item: CounsellingEnquiry, nextStatus: AdmissionStatus) => {
+    if (nextStatus === "Follow-up Required") {
+      setReschedulingEnquiry(item);
+      setRescheduleCustomDate(item.followUpDate ? dmyToYmd(item.followUpDate) : dmyToYmd(getFutureDateDMY(3)));
+      setRescheduleNote(item.followUpRemarks || "");
+      setRescheduleAmountPaid("");
       return;
     }
+    if (nextStatus === "Admission Confirmed") {
+      setConfirmingEnquiry(item);
+      setConfirmRemarks(item.followUpRemarks || "");
+      setConfirmAmountPaid(item.amountPaid && item.amountPaid > 0 ? String(item.amountPaid) : "");
+      return;
+    }
+    if (nextStatus === "Not Interested") {
+      handleQuickNotInterested(item);
+      return;
+    }
+    const todayStr = formatDMYFromDate(new Date());
+    const updated: CounsellingEnquiry = {
+      ...item,
+      admissionStatus: nextStatus,
+      followUpDate: (nextStatus === "Open Enquiry" || nextStatus === "Admission Cancelled") ? "" : item.followUpDate,
+      counsellorObservations: item.counsellorObservations
+        ? `${item.counsellorObservations}\n[${todayStr} Quick Update]: Status changed to ${nextStatus}.`
+        : `[${todayStr} Quick Update]: Status changed to ${nextStatus}.`,
+      updatedAt: todayStr
+    };
+    onSaveEnquiry(updated);
+    setDeleteToast(
+      nextStatus === "Entrance Test Required"
+        ? `✓ ${item.studentName} moved to Entrance Test — click "Marks / Feedback" after test completes!`
+        : `✓ Updated ${item.studentName} (${item.enquiryNo}) to ${nextStatus}.`
+    );
+    setTimeout(() => setDeleteToast(null), 3500);
+  };
+
+  const openEntranceTestModal = (item: CounsellingEnquiry) => {
+    setTestResultEnquiry(item);
+    setTestResultDateYmd(item.entranceTestDate ? dmyToYmd(item.entranceTestDate) : getTodayYMDStr());
+    setTestResultMarks(item.entranceTestMarks || "");
+    setTestResultOutcome(item.entranceTestResult || "Qualified / Passed");
+    setTestResultFeedback(item.entranceTestFeedback || "");
+  };
+
+  const handleSaveEntranceTestResult = (nextAction: "keep" | "followup" | "confirm" | "notInterested") => {
+    if (!testResultEnquiry) return;
+    const cleanMarks = testResultMarks.trim();
+    const cleanFeedback = testResultFeedback.trim();
+    if (testResultOutcome !== "Pending" && testResultOutcome !== "Absent" && !cleanMarks && !cleanFeedback) {
+      setDeleteToast("⚠️ Please enter Entrance Test Marks or Feedback before saving.");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
+
+    const todayStr = formatDMYFromDate(new Date());
+    const testDateDMY = (testResultDateYmd ? ymdToDmy(testResultDateYmd) : "") || testResultEnquiry.entranceTestDate || todayStr;
+    const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    const summaryLine = `[${testDateDMY} Entrance Test]: Result: ${testResultOutcome}${cleanMarks ? ` | Marks: ${cleanMarks}` : ""}${cleanFeedback ? ` | Feedback: ${cleanFeedback}` : ""}`;
+    const testLog: CounsellingFollowUpLog = {
+      id: `LOG-${Date.now()}`,
+      timestamp: `${todayStr} ${nowTime}`,
+      mode: "In-Person Visit",
+      counsellorName: activeCounsellor?.name || testResultEnquiry.counsellorName || "Admissions Counsellor",
+      notes: `Entrance Test (${testDateDMY}): ${testResultOutcome}${cleanMarks ? ` • Marks: ${cleanMarks}` : ""}${cleanFeedback ? ` • ${cleanFeedback}` : ""}`
+    };
+
+    const combinedRemark = cleanFeedback
+      ? `Test ${testResultOutcome}${cleanMarks ? ` (${cleanMarks})` : ""}: ${cleanFeedback}`
+      : `Entrance Test: ${testResultOutcome}${cleanMarks ? ` (${cleanMarks})` : ""}`;
+
+    const updated: CounsellingEnquiry = {
+      ...testResultEnquiry,
+      admissionStatus: nextAction === "keep" ? "Entrance Test Required" : testResultEnquiry.admissionStatus,
+      entranceTestDate: testDateDMY,
+      entranceTestMarks: cleanMarks,
+      entranceTestResult: testResultOutcome,
+      entranceTestFeedback: cleanFeedback,
+      followUpRemarks: cleanFeedback ? combinedRemark : (testResultEnquiry.followUpRemarks || combinedRemark),
+      followUpLogs: [...(testResultEnquiry.followUpLogs || []), testLog],
+      counsellorObservations: testResultEnquiry.counsellorObservations
+        ? `${testResultEnquiry.counsellorObservations}\n${summaryLine}`
+        : summaryLine,
+      updatedAt: todayStr,
+      updatedAtTimestamp: Date.now()
+    };
+
+    onSaveEnquiry(updated);
+    if (inspectingEnquiry && inspectingEnquiry.id === updated.id) {
+      setInspectingEnquiry(updated);
+    }
+    setTestResultEnquiry(null);
+
+    if (nextAction === "followup") {
+      setReschedulingEnquiry(updated);
+      setRescheduleCustomDate(updated.followUpDate ? dmyToYmd(updated.followUpDate) : dmyToYmd(getFutureDateDMY(3)));
+      setRescheduleNote(combinedRemark);
+      setRescheduleAmountPaid(updated.amountPaid && updated.amountPaid > 0 ? String(updated.amountPaid) : "");
+      return;
+    }
+    if (nextAction === "confirm") {
+      setConfirmingEnquiry(updated);
+      setConfirmRemarks(combinedRemark);
+      setConfirmAmountPaid(updated.amountPaid && updated.amountPaid > 0 ? String(updated.amountPaid) : "");
+      return;
+    }
+    if (nextAction === "notInterested") {
+      setNotInterestedEnquiry(updated);
+      setNotInterestedReason(cleanFeedback || "Did not qualify / Parent opted out after entrance test");
+      return;
+    }
+
+    setDeleteToast(`📝 Entrance Test marks & feedback saved for ${updated.studentName} (${updated.enquiryNo})!`);
+    setTimeout(() => setDeleteToast(null), 3500);
+  };
+
+  const handleApplyReschedule = async (enquiry: CounsellingEnquiry, newDateDMY: string, note?: string, paidAmount?: number) => {
+    if (!newDateDMY || !newDateDMY.trim()) {
+      setDeleteToast("⚠️ Please select or enter a valid reschedule date!");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
+    const cleanNote = (note || "").trim();
+    const numericAmount = paidAmount && Number.isFinite(paidAmount) && paidAmount > 0 ? Math.round(paidAmount) : undefined;
+    const todayStr = formatDMYFromDate(new Date());
+    const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const amountSuffix = numericAmount ? ` | Amount Paid: ₹${numericAmount.toLocaleString("en-IN")}` : "";
+
+    const rescheduleLog: CounsellingFollowUpLog | null = (cleanNote || numericAmount) ? {
+      id: `LOG-${Date.now()}`,
+      timestamp: `${todayStr} ${nowTime}`,
+      mode: "Phone Call",
+      counsellorName: activeCounsellor?.name || enquiry.counsellorName || "Admissions Counsellor",
+      notes: `${cleanNote || "Follow-up rescheduled"}${amountSuffix}`,
+      ...(numericAmount ? { amountPaid: numericAmount } : {}),
+      nextFollowUpDate: newDateDMY.trim()
+    } : null;
+
     const updated: CounsellingEnquiry = {
       ...enquiry,
       admissionStatus: "Follow-up Required",
       followUpDate: newDateDMY.trim(),
+      ...(cleanNote ? { followUpRemarks: cleanNote } : {}),
+      ...(numericAmount ? { amountPaid: numericAmount } : {}),
+      ...(rescheduleLog ? { followUpLogs: [...(enquiry.followUpLogs || []), rescheduleLog] } : {}),
       counsellorObservations: enquiry.counsellorObservations
-        ? `${enquiry.counsellorObservations}\n[${formatDMYFromDate(new Date())} Follow-up Call]: Rescheduled next call to ${newDateDMY.trim()}${note ? ` (${note})` : ""}`
-        : `[${formatDMYFromDate(new Date())} Follow-up Call]: Rescheduled next call to ${newDateDMY.trim()}${note ? ` (${note})` : ""}`,
-      updatedAt: formatDMYFromDate(new Date())
+        ? `${enquiry.counsellorObservations}\n[${todayStr} Follow-up Call]: Rescheduled next call to ${newDateDMY.trim()}${cleanNote ? ` (${cleanNote})` : ""}${amountSuffix}`
+        : `[${todayStr} Follow-up Call]: Rescheduled next call to ${newDateDMY.trim()}${cleanNote ? ` (${cleanNote})` : ""}${amountSuffix}`,
+      updatedAt: todayStr
     };
     onSaveEnquiry(updated);
     setReschedulingEnquiry(null);
     setRescheduleCustomDate("");
     setRescheduleNote("");
+    setRescheduleAmountPaid("");
     setDeleteToast(`📅 Follow-up for ${enquiry.studentName} rescheduled to ${newDateDMY.trim()}!`);
     setTimeout(() => setDeleteToast(null), 3500);
   };
@@ -4038,6 +4539,16 @@ Warm regards,
     switch (selectedMetricCard) {
       case "total":
         return base;
+      case "open":
+        return base.filter(
+          e =>
+            e.admissionStatus !== "Admission Confirmed" &&
+            e.admissionStatus !== "Not Interested" &&
+            e.admissionStatus !== "Admission Cancelled" &&
+            e.admissionStatus !== "Entrance Test Required" &&
+            e.admissionStatus !== "Follow-up Required" &&
+            e.admissionStatus !== "Interested"
+        );
       case "entrance":
         return base.filter(e => e.admissionStatus === "Entrance Test Required");
       case "followup":
@@ -4092,7 +4603,7 @@ Warm regards,
       if (metricToDate && parsed.ymd && parsed.ymd > metricToDate) return false;
 
       // 4. Class filter
-      if (metricClassFilter !== "ALL" && item.applyingForClass !== metricClassFilter) return false;
+      if (!matchesClassFilter(item.applyingForClass, metricClassFilter)) return false;
 
       // 5. Search query
       if (metricSearchQuery.trim()) {
@@ -4142,6 +4653,12 @@ Warm regards,
       "WhatsApp No",
       "Residential Address",
       "Admission Status",
+      "Entrance Test Result",
+      "Entrance Test Marks",
+      "Entrance Test Feedback",
+      "Entrance Test Date",
+      "Amount Paid (INR)",
+      "Follow-up Remarks",
       "Follow-up Date",
       "Counsellor ID",
       "Counsellor Name",
@@ -4160,6 +4677,12 @@ Warm regards,
       e.whatsappNo,
       `"${(e.residentialAddress || "").replace(/"/g, '""')}"`,
       e.admissionStatus,
+      `"${e.entranceTestResult || ""}"`,
+      `"${(e.entranceTestMarks || "").replace(/"/g, '""')}"`,
+      `"${(e.entranceTestFeedback || "").replace(/"/g, '""')}"`,
+      e.entranceTestDate || "",
+      e.amountPaid && e.amountPaid > 0 ? String(e.amountPaid) : "0",
+      `"${(e.followUpRemarks || "").replace(/"/g, '""')}"`,
       e.followUpDate || "",
       e.counsellorId || "",
       `"${(e.counsellorName || "").replace(/"/g, '""')}"`,
@@ -4292,6 +4815,7 @@ Warm regards,
 
     const reportTitleMap: Record<string, string> = {
       total: userRole === "Counsellor" ? "My Enquiries — Date-Wise Report" : "Total Enquiries — Date-Wise Activity Report",
+      open: "Open Leads (Pending Decision) — Date-Wise Register",
       entrance: "Entrance Tests Scheduled & Required — Date-Wise Register",
       followup: "Follow-up Due & Hot Leads — Date-Wise Action Planner",
       confirmed: "Confirmed Admissions — Date-Wise Enrolment Register",
@@ -4540,56 +5064,57 @@ Warm regards,
   };
 
   return (
-    <div className={`space-y-6 pb-24 ${standalone ? "w-full bg-slate-100 dark:bg-slate-950 p-4 md:p-8 custom-scrollbar" : ""}`}>
+    <div className={`space-y-5 pb-24 ${standalone ? "w-full min-h-full bg-[#FDF5EB] dark:bg-slate-950 p-4 md:p-8 custom-scrollbar" : "bg-[#FDF5EB] dark:bg-slate-950"}`}>
       {/* Top Sticky Navigation Header Bar (Remains visible & highlighted on scroll, hidden during print) */}
-      <div className="sticky top-0 z-50 pt-1 pb-2 -mt-1 bg-slate-100/90 dark:bg-slate-950/90 backdrop-blur-md transition-all no-print">
-        <div className="bg-white/98 dark:bg-slate-900/98 backdrop-blur-xl border border-slate-200/90 dark:border-slate-800/90 p-3.5 sm:p-4 rounded-2xl shadow-xl flex items-center justify-between gap-3 sm:gap-4 transition-all ring-1 ring-slate-900/5 dark:ring-white/10">
+      <div className="sticky top-0 z-50 pt-1 pb-2 -mt-1 bg-[#FDF5EB]/95 dark:bg-slate-950/90 backdrop-blur-md transition-all no-print">
+        <div className="bg-gradient-to-r from-[#FFF3E3] via-[#FFFBF5] to-[#FFFFFF] dark:from-slate-900 dark:via-slate-900 dark:to-slate-900 border border-[#F3C89B] dark:border-slate-800 border-b-2 border-b-[#9A3412] p-3.5 sm:p-4 rounded-2xl shadow-sm flex items-center justify-between gap-3 sm:gap-4 transition-all">
           <div className="flex items-center gap-3">
             <img 
               src="/birla_open_minds_logo.png" 
               alt="Logo" 
-              className="w-10 h-10 rounded-xl border border-slate-200 object-contain bg-white p-1 shadow-sm"
+              className="w-11 h-11 rounded-xl border border-[#F4BC86] object-contain bg-white p-1 shadow-xs"
             />
             <div>
-              <h2 className="text-[11px] sm:text-xs font-black uppercase text-orange-600 dark:text-orange-400 tracking-wider">
+              <h2 className="text-[11px] sm:text-xs font-black uppercase text-[#7F1D1D] dark:text-orange-400 tracking-wider">
                 Birla Open Minds International School
               </h2>
-              <p className="text-xs sm:text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+              <p className="text-xs sm:text-sm font-black text-[#1C0D06] dark:text-white flex items-center gap-2">
                 <span>Counselling Department Portal</span>
-                <span className="px-2 py-0.5 rounded-full bg-orange-100 dark:bg-orange-950 text-orange-700 dark:text-orange-300 text-[10px] font-extrabold border border-orange-200 dark:border-orange-800">
+                <span className="px-2 py-0.5 rounded-md bg-[#FCEBD9] dark:bg-orange-950/60 text-[#7F1D1D] dark:text-orange-300 text-[10px] font-extrabold border border-[#E8BE92] dark:border-orange-800">
                   Official Desk
                 </span>
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap justify-end">
             {userRole !== "Counsellor" && (
               <button
                 type="button"
                 onClick={() => {
                   window.location.href = "/?portal=management";
                 }}
-                className="hidden md:flex items-center gap-1.5 px-3 py-1.5 bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/60 dark:hover:bg-purple-900/60 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-xs"
+                className="hidden md:flex items-center gap-1.5 px-3 py-2 bg-[#FFF4E8] hover:bg-[#FFE6CC] dark:bg-slate-800 dark:hover:bg-slate-700 border border-[#F3C89B] dark:border-slate-700 text-[#7F1D1D] dark:text-slate-200 rounded-xl text-xs font-extrabold transition-all cursor-pointer shadow-2xs"
                 title="Open Executive Management Portal"
               >
-                <Award size={14} className="text-purple-500" />
+                <Award size={14} className="text-[#C2410C] dark:text-orange-400" />
                 <span>Executive Management</span>
               </button>
             )}
 
             {/* Highlighted Active Counsellor Profile Badge (shown for Counsellor role) */}
             {userRole === "Counsellor" && (
-              <div className="flex items-center gap-2.5 px-3.5 py-1.5 bg-amber-100/90 dark:bg-orange-950/80 border-2 border-amber-400 dark:border-amber-500/80 rounded-2xl shadow-md ring-2 ring-amber-400/30 transition-all" title="Private Active Counsellor Workspace">
-                <div className="w-8 h-8 rounded-full bg-gradient-to-br from-orange-600 via-amber-600 to-yellow-600 text-white flex items-center justify-center font-black text-xs shrink-0 shadow-sm border border-amber-300">
+              <div className="flex items-center gap-3 px-4 py-2 min-w-[178px] bg-[#FFF4E8] dark:bg-slate-800 border border-[#F4BC86] dark:border-slate-700 rounded-xl shadow-2xs transition-all" title="Private Active Counsellor Workspace">
+                <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#C2410C] to-[#9A3412] text-white flex items-center justify-center font-black text-sm shrink-0 shadow-2xs">
                   {activeCounsellor?.name ? activeCounsellor.name.slice(0, 2).toUpperCase() : "SR"}
                 </div>
                 <div className="text-left leading-tight pr-1">
-                  <span className="block text-xs font-black text-slate-900 dark:text-amber-100 tracking-wide">
-                    {activeCounsellor?.name || "sravan"}
+                  <span className="block text-sm font-black text-[#1C0D06] dark:text-slate-100 capitalize tracking-wide">
+                    {activeCounsellor?.name || "Sravan"}
                   </span>
-                  <span className="block text-[10px] font-black text-[#800020] dark:text-amber-400 uppercase tracking-wider">
-                    🔒 {activeCounsellor?.name?.toLowerCase().includes("sravan") ? "sravan COUNSELLOR" : `${activeCounsellor?.name || "sravan"} COUNSELLOR`}
+                  <span className="flex items-center gap-1 text-[10px] font-extrabold text-[#7F1D1D] dark:text-orange-300 uppercase tracking-wider mt-0.5">
+                    <Lock size={10} className="text-[#C2410C] dark:text-orange-400" />
+                    <span>Active Counsellor</span>
                   </span>
                 </div>
               </div>
@@ -4603,18 +5128,22 @@ Warm regards,
                 setInspectingEnquiry(null);
                 setSelectedMetricCard(null);
               }}
-              className="flex items-center gap-1.5 px-3 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-xl text-xs font-black transition-all shadow cursor-pointer active:scale-95"
+              className={`flex items-center gap-1.5 px-3 py-2 border rounded-xl text-xs font-extrabold transition-all shadow-2xs cursor-pointer active:scale-95 ${
+                activeView === "list"
+                  ? "bg-[#FFE6CC] dark:bg-orange-950/60 text-[#7F1D1D] dark:text-orange-300 border-[#EA580C] dark:border-orange-700"
+                  : "bg-[#FFF4E8] hover:bg-[#FFE6CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F3C89B] dark:border-slate-700"
+              }`}
               title="Go to Counsellor Home Page"
             >
-              <span className="text-sm">🏠</span>
+              <Home size={14} className={activeView === "list" ? "text-[#9A3412] dark:text-orange-300" : "text-[#7F1D1D] dark:text-slate-300"} />
               <span>Home</span>
             </button>
 
             <div
-              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border ${
+              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-[11px] font-extrabold border ${
                 isCloudSyncing || isRefreshingDept
-                  ? "bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-700"
-                  : "bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-700"
+                  ? "bg-[#FFFBEB] dark:bg-amber-900/30 text-[#B45309] dark:text-amber-300 border-[#FDE68A] dark:border-amber-700"
+                  : "bg-[#ECFDF5] dark:bg-emerald-900/30 text-[#065F46] dark:text-emerald-300 border-[#6EE7B7] dark:border-emerald-700"
               }`}
               title={
                 isCloudSyncing || isRefreshingDept
@@ -4624,7 +5153,7 @@ Warm regards,
             >
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isCloudSyncing || isRefreshingDept ? "bg-amber-500 animate-ping" : "bg-emerald-500"
+                  isCloudSyncing || isRefreshingDept ? "bg-amber-500 animate-ping" : "bg-[#059669]"
                 }`}
               />
               <span>{isCloudSyncing || isRefreshingDept ? "Syncing Cloud..." : "Cloud Live"}</span>
@@ -4634,17 +5163,17 @@ Warm regards,
               type="button"
               onClick={handleRefreshDept}
               disabled={isRefreshingDept || isCloudSyncing}
-              className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold transition-all shadow cursor-pointer active:scale-95 disabled:opacity-60"
+              className="flex items-center gap-1.5 px-3 py-2 bg-[#FFF4E8] hover:bg-[#FFE6CC] dark:bg-orange-950/60 dark:hover:bg-orange-900/60 text-[#7F1D1D] dark:text-orange-300 border border-[#F4BC86] dark:border-orange-800 rounded-xl text-xs font-extrabold transition-all shadow-2xs cursor-pointer active:scale-95 disabled:opacity-60"
               title="Force Fresh Pull from Cloud Database (Stay on Page)"
             >
-              <RefreshCw size={14} className={isRefreshingDept || isCloudSyncing ? "animate-spin text-emerald-200" : ""} />
+              <RefreshCw size={14} className={isRefreshingDept || isCloudSyncing ? "animate-spin text-[#C2410C]" : "text-[#C2410C] dark:text-orange-400"} />
               <span>{isRefreshingDept || isCloudSyncing ? "Syncing..." : "Refresh Dept"}</span>
             </button>
 
             {toggleTheme && (
               <button
                 onClick={toggleTheme}
-                className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer"
+                className="p-2 rounded-xl bg-[#FFF4E8] dark:bg-slate-800 text-[#7F1D1D] dark:text-slate-200 hover:bg-[#FFE6CC] border border-[#F3C89B] dark:border-slate-700 transition-all cursor-pointer"
                 title="Toggle Theme"
               >
                 {theme === "dark" ? <Sun size={16} className="text-[#F6AD55]" /> : <Moon size={16} />}
@@ -4654,7 +5183,7 @@ Warm regards,
             {onLogout && (
               <button
                 onClick={onLogout}
-                className="flex items-center gap-1.5 px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all shadow cursor-pointer"
+                className="flex items-center gap-1.5 px-3 py-2 bg-[#FFF1F2] hover:bg-[#FFE4E6] dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-[#9F1239] dark:text-rose-300 border border-[#FECDD3] dark:border-rose-800 rounded-xl text-xs font-extrabold transition-all shadow-2xs cursor-pointer"
               >
                 <LogOut size={14} />
                 <span>Log Out Session</span>
@@ -4664,48 +5193,10 @@ Warm regards,
         </div>
       </div>
 
-      {/* Main Banner */}
-      <div className="bg-gradient-to-r from-orange-600 via-amber-600 to-indigo-700 text-white p-6 rounded-2xl shadow-xl flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="px-2.5 py-0.5 rounded-full bg-white/20 text-xs font-black tracking-wider uppercase backdrop-blur-sm">
-              🏫 Admission Desk
-            </span>
-            <span className="text-xs text-orange-200 font-medium">Birla Open Minds International School</span>
-            {userRole === "Counsellor" && activeCounsellor && (
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/80 text-white text-[10px] font-black uppercase">
-                🔒 Private Workspace: {activeCounsellor.name} ({activeCounsellor.id})
-              </span>
-            )}
-          </div>
-          <h1 className="text-2xl font-black tracking-tight">Parent Counselling & Admission Records</h1>
-          <p className="text-xs text-orange-100 max-w-2xl">
-            {userRole === "Counsellor" && activeCounsellor
-              ? `Welcome ${activeCounsellor.name}! Only your assigned parent enquiries & follow-ups are displayed in this secure portal.`
-              : "Digital Management of New Admission Enquiries, Parent Interactions, Follow-ups & Official Counselling Records across all 10 Counsellors."}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5 flex-wrap">
-          {/* Prominent Counsellor Home Button */}
-          <button
-            type="button"
-            onClick={() => guardWhileRecordingActive(() => {
-              setActiveView("list");
-              setSelectedEnquiry(null);
-              setInspectingEnquiry(null);
-              setSelectedMetricCard(null);
-            })}
-            className={`px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer border shadow-md active:scale-95 ${
-              activeView === "list"
-                ? "bg-white text-orange-950 border-white font-black"
-                : "bg-white/15 hover:bg-white/25 text-white border-white/30"
-            }`}
-            title="Go directly to Counsellor Home Page (Enquiries List)"
-          >
-            <span className="text-base">🏠</span>
-            <span>Counsellor Home</span>
-          </button>
+      {/* Main Action Toolbar - Light Orange, Biscuit & Dark Orange CTA */}
+      <div className="bg-white dark:bg-slate-900 text-[#1C0D06] dark:text-white px-4 py-3 sm:px-5 sm:py-3.5 rounded-2xl shadow-xs border border-[#F3C89B] dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap w-full">
+          {/* Warm Biscuit & Maroon Utility Buttons */}
 
           <button
             type="button"
@@ -4717,25 +5208,25 @@ Warm regards,
               setPasswordErrorMsg("");
               setIsChangePasswordModalOpen(true);
             }}
-            className="px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer border bg-white/15 hover:bg-white/25 text-white border-white/30 shadow-xs"
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
             title="Reset or change your login password"
           >
-            <KeyRound size={15} className="text-amber-300" />
+            <KeyRound size={14} className="text-[#9A3412] dark:text-orange-400" />
             <span>Change Password</span>
           </button>
 
           <button
             onClick={() => guardWhileRecordingActive(() => setActiveView("audio-desk"))}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer border ${
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border shadow-2xs active:scale-95 ${
               activeView === "audio-desk"
-                ? "bg-white text-indigo-900 shadow-md border-white font-black"
-                : "bg-white/10 hover:bg-white/20 text-white border-white/20"
+                ? "bg-[#FFE3C2] dark:bg-orange-950/60 text-[#7F1D1D] dark:text-orange-300 border-[#EA580C] dark:border-orange-700"
+                : "bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700"
             }`}
           >
-            <Headphones size={15} /> 
+            <Headphones size={14} className={activeView === "audio-desk" ? "text-[#7F1D1D] dark:text-orange-300" : "text-[#9A3412] dark:text-orange-400"} /> 
             <span>Meeting Audios</span>
             {recordedCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full bg-emerald-400 text-slate-900 font-mono text-[10px] font-black">
+              <span className="px-1.5 py-0.2 rounded-md bg-[#FCEBD9] dark:bg-slate-700 text-[#7F1D1D] dark:text-slate-100 font-mono text-[10px] font-black border border-[#E8BE92] dark:border-slate-600">
                 {recordedCount}
               </span>
             )}
@@ -4744,41 +5235,54 @@ Warm regards,
           <button
             type="button"
             onClick={() => setIsReportModalOpen(true)}
-            className="px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer border bg-emerald-500 hover:bg-emerald-600 text-white shadow-md active:scale-95 border-emerald-400"
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
             title="Generate 1-Click Day, Week, and Month reports for WhatsApp"
           >
-            <Send size={15} />
-            <span>📊 1-Click WhatsApp Report</span>
+            <Send size={14} className="text-[#9A3412] dark:text-orange-400" />
+            <span>1-Click WhatsApp Report</span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsTokenListReportModalOpen(true)}
-            className="px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer border bg-amber-400 hover:bg-amber-500 text-slate-950 shadow-md active:scale-95 border-amber-300"
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
             title="View Day-Wise & Custom Date Range Total Token Count Report"
           >
-            <FileText size={15} />
-            <span>🎟️ Token Count Report</span>
+            <FileText size={14} className="text-[#9A3412] dark:text-orange-400" />
+            <span>Token Count Report</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsTargetModalOpen(true)}
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95 whitespace-nowrap shrink-0"
+            title="View Grade-Wise Admission Count vs Management Targets (Live Sync)"
+          >
+            <Target size={14} className="text-[#9A3412] dark:text-orange-400" />
+            <span>Targets &amp; Admission Count</span>
+            <span className="px-1.5 py-0.2 rounded-md bg-[#FCEBD9] dark:bg-slate-700 text-[#7F1D1D] dark:text-slate-100 font-mono text-[10px] font-black border border-[#E8BE92] dark:border-slate-600 tabular-nums">
+              {counsellorTargetTracker.toolbarConfirmed}/{counsellorTargetTracker.toolbarTarget}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={handleDownloadFullBackup}
-            className="px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer border bg-sky-600 hover:bg-sky-700 text-white shadow-md active:scale-95 border-sky-400"
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
             title="Download complete JSON Backup of all Enquiries, Tokens & Counsellor Data"
           >
-            <Download size={15} />
-            <span>💾 Backup Data</span>
+            <Download size={14} className="text-[#9A3412] dark:text-orange-400" />
+            <span>Backup Data</span>
           </button>
 
           <button
             type="button"
             onClick={() => backupRestoreInputRef.current?.click()}
-            className="px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer border bg-white/15 hover:bg-white/25 text-white shadow-md active:scale-95 border-white/30"
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
             title="Restore Enquiries & Tokens from a previously downloaded JSON backup file"
           >
-            <Upload size={15} />
-            <span>📂 Restore Backup</span>
+            <Upload size={14} className="text-[#9A3412] dark:text-orange-400" />
+            <span>Restore Backup</span>
           </button>
           <input
             ref={backupRestoreInputRef}
@@ -4794,18 +5298,19 @@ Warm regards,
               setParentKioskDefaultMode("print_qr");
               setIsParentKioskModalOpen(true);
             }}
-            className="px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer border bg-indigo-600 hover:bg-indigo-700 text-white shadow-md active:scale-95 border-indigo-400"
+            className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
             title="Open or Print Reception Self-Registration QR Kiosk Poster"
           >
-            <Smartphone size={15} className="text-indigo-200" />
-            <span>📱 Reception QR Desk</span>
+            <Smartphone size={14} className="text-[#9A3412] dark:text-orange-400" />
+            <span>Reception QR Desk</span>
             {pendingParentEntries.length > 0 ? (
-              <span className="px-2 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-black animate-pulse shadow-sm">
+              <span className="px-1.5 py-0.5 rounded-md bg-[#FFF1F2] text-[#9F1239] border border-[#FECDD3] text-[10px] font-black">
                 {pendingParentEntries.length} IN LOUNGE
               </span>
             ) : (
-              <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-900 text-[9px] font-black">
-                LIVE
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#ECFDF5] text-[#065F46] border border-[#6EE7B7] text-[9px] font-extrabold">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#059669]" />
+                <span>LIVE</span>
               </span>
             )}
           </button>
@@ -4813,61 +5318,66 @@ Warm regards,
           {userRole !== "Counsellor" && (
             <button
               onClick={() => guardWhileRecordingActive(() => { window.location.href = "/?portal=management"; })}
-              className="px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer border bg-white/10 hover:bg-white/20 text-white border-white/20"
+              className="px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700 shadow-2xs active:scale-95"
               title="Open Executive Management Portal"
             >
-              <Award size={15} /> Executive Desk
+              <Award size={14} className="text-[#9A3412] dark:text-orange-400" />
+              <span>Executive Desk</span>
             </button>
           )}
 
           {userRole !== "Counsellor" && (
             <button
               onClick={() => guardWhileRecordingActive(() => setActiveView("accounts"))}
-              className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer border ${
+              className={`px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border shadow-2xs active:scale-95 ${
                 activeView === "accounts"
-                  ? "bg-white text-orange-800 shadow-md border-white"
-                  : "bg-white/10 hover:bg-white/20 text-white border-white/20"
+                  ? "bg-[#FFE3C2] dark:bg-orange-950/60 text-[#7F1D1D] dark:text-orange-300 border-[#EA580C] dark:border-orange-700"
+                  : "bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border-[#F4C99D] dark:border-slate-700"
               }`}
             >
-              <KeyRound size={15} /> Counsellor Accounts & Access ({localAccounts.length})
+              <KeyRound size={14} className={activeView === "accounts" ? "text-[#7F1D1D] dark:text-orange-300" : "text-[#9A3412] dark:text-orange-400"} />
+              <span>Counsellor Accounts &amp; Access ({localAccounts.length})</span>
             </button>
           )}
 
           {activeView !== "list" && (
             <button
               onClick={() => guardWhileRecordingActive(() => setActiveView("list"))}
-              className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer border border-white/20"
+              className="px-3 py-2 bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer border border-[#F4C99D] dark:border-slate-700 shadow-2xs"
             >
-              <FileText size={15} /> All Enquiries List
+              <FileText size={14} className="text-[#9A3412] dark:text-orange-400" />
+              <span>All Enquiries List</span>
             </button>
           )}
 
+          {/* Single Standout Dark Orange Primary CTA */}
           <button
             onClick={() => guardWhileRecordingActive(startNewEnquiry)}
-            className="px-4 py-2.5 bg-white text-orange-700 hover:bg-orange-50 rounded-xl text-xs font-black tracking-wide shadow-lg hover:shadow-xl transition-all flex items-center gap-2 cursor-pointer"
+            className="sm:ml-auto px-4 py-2 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white border border-[#9A3412] rounded-xl text-xs font-black tracking-wide shadow-sm transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
           >
-            <PlusCircle size={16} /> New Admission Form
+            <PlusCircle size={15} />
+            <span>New Admission Form</span>
           </button>
         </div>
       </div>
 
       {/* Active In-Progress Claimed Lead Recovery Banner */}
       {activeDraft && activeDraft.formData && activeDraft.formData.studentName && activeView !== "form" && (!activeDraft.counsellorId || !activeCounsellor?.id || String(activeDraft.counsellorId).toLowerCase() === activeCounsellor.id.toLowerCase()) && (
-        <div className="p-4 bg-gradient-to-r from-orange-600 via-amber-600 to-yellow-600 text-white rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-xl border border-amber-400/40 animate-in fade-in slide-in-from-top-3">
+        <div className="p-4 bg-[#FFFBEB] dark:bg-amber-950/40 text-[#0F172A] dark:text-amber-100 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-xs border border-[#FDE68A] dark:border-amber-800 border-l-4 border-l-[#D97706] animate-in fade-in slide-in-from-top-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-white/20 backdrop-blur-md flex items-center justify-center font-black text-xl shrink-0 border border-white/30 text-white shadow-md">
-              ⚡
+            <div className="w-10 h-10 rounded-xl bg-[#FEF3C7] dark:bg-amber-900/60 flex items-center justify-center shrink-0 border border-[#FDE68A] dark:border-amber-700 text-[#B45309] dark:text-amber-300">
+              <Zap size={18} />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2.5 py-0.5 rounded-full bg-white text-orange-950 text-[10px] font-black uppercase tracking-wider">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="px-2.5 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-amber-900 text-[#92400E] dark:text-amber-200 border border-[#FDE68A] dark:border-amber-700 text-[10px] font-extrabold uppercase tracking-wider">
                   In-Progress Claimed Lead
                 </span>
-                <span className="text-xs font-extrabold text-amber-100">
-                  Student: <strong className="text-white font-black">{activeDraft.formData.studentName}</strong> (Class {activeDraft.formData.applyingForClass})
+                <span className="text-xs font-bold text-[#475569] dark:text-amber-200">
+                  Student: <strong className="text-[#0F172A] dark:text-white font-black">{activeDraft.formData.studentName}</strong> (Class {activeDraft.formData.applyingForClass})
                 </span>
               </div>
-              <p className="text-[11px] text-amber-100 mt-0.5 font-medium">
+              <p className="text-[11px] text-[#64748B] dark:text-amber-200/80 mt-0.5 font-medium">
                 Parent details auto-filled from reception kiosk. Click below to resume filling the admission form without losing data.
               </p>
             </div>
@@ -4885,9 +5395,10 @@ Warm regards,
                 setSelectedEnquiry(null);
                 setActiveView("form");
               }}
-              className="px-4 py-2.5 bg-white hover:bg-amber-50 text-orange-950 text-xs font-black rounded-xl shadow-lg transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
+              className="px-4 py-2 bg-[#B45309] hover:bg-[#92400E] text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
             >
-              <span>📝 Resume &amp; Complete Admission Form</span>
+              <FileText size={14} />
+              <span>Resume &amp; Complete Admission Form</span>
             </button>
             <button
               type="button"
@@ -4896,7 +5407,7 @@ Warm regards,
                   handleReleasePendingClaimedToken(pendingUnsavedClaim);
                 }
               }}
-              className="p-2 bg-black/20 hover:bg-black/30 text-white rounded-xl transition-all cursor-pointer"
+              className="p-2 bg-white hover:bg-[#FFF1F2] text-[#64748B] hover:text-[#BE123C] border border-[#FDE68A] rounded-xl transition-all cursor-pointer"
               title="Release token back to queue & discard draft"
             >
               <X size={16} />
@@ -4905,46 +5416,47 @@ Warm regards,
         </div>
       )}
 
-      {/* 🔔 SMART SCHEDULED FOLLOW-UP CALLS NOTIFICATION HUB */}
+      {/* SMART SCHEDULED FOLLOW-UP CALLS NOTIFICATION HUB */}
       {activeView === "list" && (
-        <div className={`rounded-2xl transition-all border-2 shadow-md overflow-hidden ${
+        <div className={`rounded-2xl transition-all border shadow-xs overflow-hidden bg-white dark:bg-slate-900 ${
           todayFollowUps.length > 0 || overdueFollowUps.length > 0
-            ? "bg-gradient-to-r from-orange-500/10 via-amber-500/10 to-rose-500/10 dark:bg-slate-900 border-orange-400 dark:border-orange-500/60 ring-2 ring-orange-400/20"
-            : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800"
+            ? "border-[#F3C89B] dark:border-slate-800"
+            : "border-[#F3C89B] dark:border-slate-800"
         }`}>
           {/* Hub Header Bar */}
-          <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-orange-200/50 dark:border-slate-800">
+          <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#FCEBD9] dark:border-slate-800 bg-gradient-to-r from-[#FFF8F0] to-white dark:from-slate-900 dark:to-slate-900">
             <div className="flex items-center gap-3">
-              <span className={`p-2.5 rounded-xl shrink-0 ${
+              <span className={`p-2.5 rounded-xl shrink-0 border ${
                 todayFollowUps.length > 0 || overdueFollowUps.length > 0
-                  ? "bg-orange-500 text-white animate-pulse shadow-md"
-                  : "bg-orange-100 dark:bg-orange-950/60 text-orange-600 dark:text-orange-400"
+                  ? "bg-[#FFF3E3] dark:bg-orange-950/60 text-[#9A3412] dark:text-orange-400 border-[#F4BC86] dark:border-orange-800"
+                  : "bg-[#FFF6EC] dark:bg-slate-800 text-[#9A3412] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
               }`}>
-                <Clock size={20} />
+                <Clock size={18} />
               </span>
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="text-sm font-black tracking-wide text-slate-900 dark:text-white flex items-center gap-1.5">
-                    <span>🔔</span>
+                  <h3 className="text-sm font-black tracking-wide text-[#1C0D06] dark:text-white flex items-center gap-1.5">
                     <span>TODAY'S SCHEDULED PARENT FOLLOW-UPS</span>
                   </h3>
                   {todayFollowUps.length > 0 && (
-                    <span className="px-2.5 py-0.5 rounded-full bg-orange-600 text-white text-xs font-black shadow-xs animate-bounce">
-                      📞 {todayFollowUps.length} Call(s) Due Today
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#FFF3E3] dark:bg-orange-950 text-[#9A3412] dark:text-orange-300 border border-[#F4BC86] dark:border-orange-800 text-xs font-extrabold">
+                      <Phone size={11} />
+                      <span>{todayFollowUps.length} Call(s) Due Today</span>
                     </span>
                   )}
                   {overdueFollowUps.length > 0 && (
-                    <span className="px-2.5 py-0.5 rounded-full bg-red-600 text-white text-xs font-black shadow-xs">
-                      ⚠️ {overdueFollowUps.length} Overdue
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#FFF1F2] dark:bg-rose-950 text-[#9F1239] dark:text-rose-300 border border-[#FECDD3] dark:border-rose-800 text-xs font-extrabold">
+                      <AlertTriangle size={11} />
+                      <span>{overdueFollowUps.length} Overdue</span>
                     </span>
                   )}
                   {todayFollowUps.length === 0 && overdueFollowUps.length === 0 && (
-                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-xs font-bold border border-emerald-300 dark:border-emerald-800">
-                      ✓ All Calls Caught Up ({upcomingFollowUps.length} upcoming scheduled)
+                    <span className="px-2.5 py-0.5 rounded-md bg-[#ECFDF5] dark:bg-emerald-950 text-[#065F46] dark:text-emerald-300 text-xs font-extrabold border border-[#6EE7B7] dark:border-emerald-800">
+                      All Calls Caught Up ({upcomingFollowUps.length} upcoming scheduled)
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                <p className="text-xs font-semibold text-[#5C2B10] dark:text-slate-400 mt-0.5">
                   {userRole === "Counsellor" && activeCounsellor
                     ? `Showing scheduled follow-up dates assigned to ${activeCounsellor.name} (${activeCounsellor.id}).`
                     : `Admissions Desk Department Follow-ups (${counsellorScopeEnquiries.length} total active records).`}
@@ -4956,16 +5468,16 @@ Warm regards,
               <button
                 type="button"
                 onClick={toggleFollowUpHubCollapsed}
-                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+                className="px-3 py-1.5 rounded-xl text-xs font-extrabold bg-[#FFF6EC] dark:bg-slate-800 hover:bg-[#FFE8CC] dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border border-[#F4C99D] dark:border-slate-700 transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs"
               >
                 {isFollowUpHubCollapsed ? (
                   <>
-                    <ChevronDown size={14} />
+                    <ChevronDown size={14} className="text-[#9A3412]" />
                     <span>Expand Calls ({todayFollowUps.length + overdueFollowUps.length})</span>
                   </>
                 ) : (
                   <>
-                    <ChevronUp size={14} />
+                    <ChevronUp size={14} className="text-[#9A3412]" />
                     <span>Minimize</span>
                   </>
                 )}
@@ -4982,57 +5494,57 @@ Warm regards,
                   <button
                     type="button"
                     onClick={() => setFollowUpTab("today")}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border ${
                       followUpTab === "today"
-                        ? "bg-orange-600 text-white border-orange-600 shadow-sm"
-                        : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-orange-50"
+                        ? "bg-[#FFE6CC] dark:bg-orange-950/60 text-[#7F1D1D] dark:text-orange-300 border-[#EA580C] dark:border-orange-700 shadow-2xs"
+                        : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700 hover:bg-[#FFE8CC]"
                     }`}
                   >
-                    🔥 Due Today ({todayFollowUps.length})
+                    Due Today ({todayFollowUps.length})
                   </button>
                   <button
                     type="button"
                     onClick={() => setFollowUpTab("overdue")}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border ${
                       followUpTab === "overdue"
-                        ? "bg-red-600 text-white border-red-600 shadow-sm"
-                        : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-red-50"
+                        ? "bg-[#FFF1F2] dark:bg-rose-950/60 text-[#9F1239] dark:text-rose-300 border-[#FECDD3] dark:border-rose-700 shadow-2xs"
+                        : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700 hover:bg-[#FFE8CC]"
                     }`}
                   >
-                    ⚠️ Overdue ({overdueFollowUps.length})
+                    Overdue ({overdueFollowUps.length})
                   </button>
                   <button
                     type="button"
                     onClick={() => setFollowUpTab("upcoming")}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border ${
                       followUpTab === "upcoming"
-                        ? "bg-blue-600 text-white border-blue-600 shadow-sm"
-                        : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-blue-50"
+                        ? "bg-[#FFE6CC] dark:bg-orange-950/60 text-[#7F1D1D] dark:text-orange-300 border-[#EA580C] dark:border-orange-700 shadow-2xs"
+                        : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700 hover:bg-[#FFE8CC]"
                     }`}
                   >
-                    📅 Upcoming ({upcomingFollowUps.length})
+                    Upcoming ({upcomingFollowUps.length})
                   </button>
                   <button
                     type="button"
                     onClick={() => setFollowUpTab("all")}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border ${
                       followUpTab === "all"
-                        ? "bg-slate-800 text-white border-slate-800 shadow-sm"
-                        : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100"
+                        ? "bg-[#C2410C] dark:bg-orange-700 text-white border-[#9A3412] dark:border-orange-600 shadow-2xs"
+                        : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700 hover:bg-[#FFE8CC]"
                     }`}
                   >
-                    📋 All Follow-ups ({allFollowUpsWithInfo.length})
+                    All Follow-ups ({allFollowUpsWithInfo.length})
                   </button>
                 </div>
 
                 <div className="relative sm:w-64">
-                  <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+                  <Search size={14} className="absolute left-3 top-2.5 text-[#9A3412]" />
                   <input
                     type="text"
                     value={followUpSearchQuery}
                     onChange={(e) => setFollowUpSearchQuery(e.target.value)}
                     placeholder="Search parent / student / phone..."
-                    className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                    className="w-full pl-8 pr-3 py-1.5 bg-[#FFF8F0] dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-bold text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#C2410C]"
                   />
                 </div>
               </div>
@@ -5092,12 +5604,12 @@ Warm regards,
                       return (
                         <div
                           key={`followup-${enquiry.id}-${info.dmy}`}
-                          className={`p-4 rounded-xl border transition-all shadow-xs hover:shadow-md flex flex-col justify-between gap-3 ${
+                          className={`p-4 rounded-xl border transition-all shadow-2xs hover:shadow-sm flex flex-col justify-between gap-3 ${
                             info.isToday
-                              ? "bg-white dark:bg-slate-900 border-orange-400 dark:border-orange-500 ring-2 ring-orange-400/20"
+                              ? "bg-white dark:bg-slate-900 border-[#FDBA74] dark:border-orange-500 border-l-4 border-l-[#EA580C]"
                               : info.isOverdue
-                              ? "bg-rose-50/50 dark:bg-rose-950/20 border-red-300 dark:border-red-900/60"
-                              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800"
+                              ? "bg-[#FFF1F2]/40 dark:bg-rose-950/20 border-[#FECDD3] dark:border-red-900/60 border-l-4 border-l-[#BE123C]"
+                              : "bg-white dark:bg-slate-900 border-[#E2E8F0] dark:border-slate-800"
                           }`}
                         >
                           <div>
@@ -5105,70 +5617,77 @@ Warm regards,
                             <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
                               <div className="flex items-center gap-1.5">
                                 {info.isToday ? (
-                                  <span className="px-2.5 py-0.5 rounded-full bg-orange-600 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 animate-pulse">
-                                    <span>🔥</span> DUE TODAY
+                                  <span className="px-2.5 py-0.5 rounded-md bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA] text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1">
+                                    DUE TODAY
                                   </span>
                                 ) : info.isOverdue ? (
-                                  <span className="px-2.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                                    <span>⚠️</span> OVERDUE BY {Math.abs(info.diffDays)} DAY{Math.abs(info.diffDays) !== 1 ? "S" : ""}
+                                  <span className="px-2.5 py-0.5 rounded-md bg-[#FFF1F2] text-[#BE123C] border border-[#FECDD3] text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1">
+                                    OVERDUE BY {Math.abs(info.diffDays)} DAY{Math.abs(info.diffDays) !== 1 ? "S" : ""}
                                   </span>
                                 ) : (
-                                  <span className="px-2.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 text-[10px] font-bold border border-blue-200 dark:border-blue-800">
-                                    📅 Due in {info.diffDays} day{info.diffDays !== 1 ? "s" : ""} ({info.dmy})
+                                  <span className="px-2.5 py-0.5 rounded-md bg-[#EFF6FF] dark:bg-blue-950 text-[#1D4ED8] dark:text-blue-300 text-[10px] font-bold border border-[#BFDBFE] dark:border-blue-800">
+                                    Due in {info.diffDays} day{info.diffDays !== 1 ? "s" : ""} ({info.dmy})
                                   </span>
                                 )}
 
-                                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-bold">
+                                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#F1F5F9] dark:bg-slate-800 text-[#475569] dark:text-slate-400 font-bold">
                                   #{enquiry.enquiryNo || enquiry.id}
                                 </span>
                               </div>
 
-                              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                              <span className="text-[11px] font-bold text-[#64748B] dark:text-slate-400 flex items-center gap-1">
                                 <Calendar size={12} className="text-slate-400" />
-                                <span>Target: <strong className="text-slate-800 dark:text-white">{info.dmy}</strong></span>
+                                <span>Target: <strong className="text-[#0F172A] dark:text-white">{info.dmy}</strong></span>
                               </span>
                             </div>
 
                             {/* Student & Parent Info */}
                             <div className="flex items-start justify-between gap-3">
                               <div>
-                                <h4 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                                <h4 className="text-sm font-black text-[#0F172A] dark:text-white flex items-center gap-2">
                                   <span>{enquiry.studentName}</span>
-                                  <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[10px] font-extrabold border border-amber-300 dark:border-amber-800">
+                                  <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-slate-800 text-[#1E293B] dark:text-slate-200 text-[10px] font-bold border border-[#CBD5E1] dark:border-slate-700">
                                     Class: {enquiry.applyingForClass}
                                   </span>
                                 </h4>
-                                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-                                  Parent: <strong className="text-slate-800 dark:text-slate-200">{enquiry.fatherName || enquiry.motherName || "Parent"}</strong>
+                                <p className="text-xs text-[#475569] dark:text-slate-400 mt-1">
+                                  Parent: <strong className="text-[#0F172A] dark:text-slate-200">{enquiry.fatherName || enquiry.motherName || "Parent"}</strong>
                                   {enquiry.contactNo && (
-                                    <span className="font-mono ml-2 text-slate-700 dark:text-slate-300 font-bold">
-                                      📞 {enquiry.contactNo}
+                                    <span className="font-mono ml-2 text-[#1E293B] dark:text-slate-300 font-bold">
+                                      • {enquiry.contactNo}
                                     </span>
                                   )}
                                 </p>
                               </div>
 
-                              <span className="text-[10px] px-2 py-0.5 rounded bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-400 font-bold shrink-0">
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-[#F1F5F9] dark:bg-slate-800 text-[#475569] dark:text-slate-300 border border-[#E2E8F0] dark:border-slate-700 font-bold shrink-0">
                                 {enquiry.counsellorName ? `Assigned: ${enquiry.counsellorName.split(" ")[0]}` : "Assigned"}
                               </span>
                             </div>
 
-                            {/* Previous Notes / Observation if any */}
-                            {enquiry.counsellorObservations && (
-                              <div className="mt-2 p-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg text-[11px] text-slate-600 dark:text-slate-300 border border-slate-200/60 dark:border-slate-700/60 line-clamp-2">
-                                <span className="font-bold text-slate-500 mr-1">📝 Notes:</span>
-                                {enquiry.counsellorObservations}
+                            {/* Previous Follow-up Remarks / Amount Paid / Notes if any */}
+                            {(enquiry.followUpRemarks || (enquiry.amountPaid && enquiry.amountPaid > 0) || enquiry.counsellorObservations) && (
+                              <div className="mt-2 p-2 bg-[#FFF6EC] dark:bg-slate-800/60 rounded-lg text-[11px] text-[#4A1C07] dark:text-slate-300 border border-[#F3C89B] dark:border-slate-700/60 space-y-1">
+                                {enquiry.amountPaid && enquiry.amountPaid > 0 ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-black text-[10px] border border-emerald-300 dark:border-emerald-800 mr-1.5">
+                                    ₹{enquiry.amountPaid.toLocaleString("en-IN")} Paid
+                                  </span>
+                                ) : null}
+                                <span className="line-clamp-2">
+                                  <span className="font-bold text-[#7F1D1D] dark:text-orange-300 mr-1">Remarks:</span>
+                                  {enquiry.followUpRemarks || enquiry.counsellorObservations}
+                                </span>
                               </div>
                             )}
                           </div>
 
                           {/* 1-Click Action Buttons Bar */}
-                          <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1.5 flex-wrap">
+                          <div className="pt-2.5 border-t border-[#F1F5F9] dark:border-slate-800 flex items-center justify-between gap-1.5 flex-wrap">
                             <div className="flex items-center gap-1.5">
                               {/* Direct Dial Call */}
                               <a
                                 href={`tel:${cleanPhone}`}
-                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white rounded-xl text-xs font-black shadow-xs transition-all flex items-center gap-1 cursor-pointer"
+                                className="px-3 py-1.5 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#6EE7B7] active:scale-95 rounded-xl text-xs font-bold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
                                 title={`Call ${enquiry.studentName}'s parent (${enquiry.contactNo})`}
                               >
                                 <Phone size={13} />
@@ -5179,26 +5698,26 @@ Warm regards,
                               <button
                                 type="button"
                                 onClick={() => handleDirectWhatsAppFollowUp(enquiry)}
-                                className="px-3 py-1.5 bg-green-500 hover:bg-green-600 active:scale-95 text-white rounded-xl text-xs font-black shadow-xs transition-all flex items-center gap-1 cursor-pointer"
+                                className="px-3 py-1.5 bg-[#F0FDF4] hover:bg-[#DCFCE7] text-[#166534] border border-[#86EFAC] active:scale-95 rounded-xl text-xs font-bold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
                                 title="Send pre-filled WhatsApp follow-up greeting"
                               >
                                 <MessageSquare size={13} />
                                 <span>WhatsApp</span>
                               </button>
 
-                              {/* 1-Click Confirm Admission */}
+                              {/* Confirm Admission (Opens 2-Column Remarks + Amount Paid Modal) */}
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (confirm(`Confirm admission for ${enquiry.studentName} (${enquiry.enquiryNo})?`)) {
-                                    handleQuickConfirmAdmission(enquiry);
-                                  }
+                                  setConfirmingEnquiry(enquiry);
+                                  setConfirmRemarks(enquiry.followUpRemarks || "");
+                                  setConfirmAmountPaid(enquiry.amountPaid && enquiry.amountPaid > 0 ? String(enquiry.amountPaid) : "");
                                 }}
-                                className="px-3 py-1.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 active:scale-95 text-white rounded-xl text-xs font-black shadow-xs transition-all flex items-center gap-1 cursor-pointer"
-                                title="Parent agreed to take admission - mark Confirmed!"
+                                className="px-3 py-1.5 bg-[#C2410C] hover:bg-[#9A3412] active:scale-95 text-white rounded-xl text-xs font-extrabold shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                title="Enter Remarks & Fee Amount Paid to Confirm Admission"
                               >
                                 <CheckCircle2 size={13} />
-                                <span>🎉 Confirm</span>
+                                <span>Confirm</span>
                               </button>
                             </div>
 
@@ -5209,12 +5728,13 @@ Warm regards,
                                 onClick={() => {
                                   setReschedulingEnquiry(enquiry);
                                   setRescheduleCustomDate(dmyToYmd(getFutureDateDMY(3)));
-                                  setRescheduleNote("");
+                                  setRescheduleNote(enquiry.followUpRemarks || "");
+                                  setRescheduleAmountPaid(enquiry.amountPaid && enquiry.amountPaid > 0 ? String(enquiry.amountPaid) : "");
                                 }}
-                                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
-                                title="Parent requested call later? Reschedule follow-up date"
+                                className="px-2.5 py-1.5 bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
+                                title="Update Remarks, Amount Paid & Reschedule follow-up date"
                               >
-                                <Clock size={13} />
+                                <Clock size={13} className="text-[#9A3412]" />
                                 <span>Reschedule</span>
                               </button>
 
@@ -5222,20 +5742,20 @@ Warm regards,
                               <button
                                 type="button"
                                 onClick={() => handleQuickNotInterested(enquiry)}
-                                className="px-2 py-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                                className="px-2.5 py-1.5 bg-[#FFF1F2] hover:bg-[#FFE4E6] dark:bg-rose-950/40 dark:hover:bg-rose-900/50 text-[#9F1239] dark:text-rose-300 border border-[#FECDD3] dark:border-rose-800/60 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 active:scale-95"
                                 title="Mark parent as Not Interested"
                               >
-                                ✕
+                                <span>Not Interested</span>
                               </button>
 
                               {/* Open Form to view/edit */}
                               <button
                                 type="button"
                                 onClick={() => editEnquiry(enquiry)}
-                                className="px-2 py-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                                className="p-1.5 text-[#9A3412] hover:text-[#7F1D1D] hover:bg-[#FFE6CC] dark:hover:bg-slate-800 rounded-lg text-xs font-bold transition-all cursor-pointer"
                                 title="Open full enquiry form"
                               >
-                                📝
+                                <Edit3 size={14} />
                               </button>
                             </div>
                           </div>
@@ -5253,27 +5773,27 @@ Warm regards,
       {/* Permanent Reception Walk-In Lounge & Parent QR Kiosk Desk */}
       {isLoungeHidden ? (
         /* Minimized / Closed Dock Bar */
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-gradient-to-r from-amber-500/10 via-orange-500/10 to-rose-500/10 dark:bg-slate-900/80 border border-amber-300/40 dark:border-slate-800 rounded-2xl shadow-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-white dark:bg-slate-900 border border-[#F3C89B] dark:border-slate-800 rounded-2xl shadow-xs">
           <div className="flex items-center gap-3">
-            <span className="p-2 rounded-xl bg-orange-100 dark:bg-orange-950/60 text-orange-600 dark:text-orange-400 shrink-0">
+            <span className="p-2 rounded-xl bg-[#FFF3E3] dark:bg-orange-950/60 text-[#9A3412] dark:text-orange-400 border border-[#F4BC86] dark:border-orange-800 shrink-0">
               <Bell size={18} />
             </span>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-black tracking-wide text-slate-800 dark:text-slate-100">
-                  🏛️ RECEPTION WALK-IN QUEUE & PARENT QR KIOSK
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-black tracking-wide text-[#1C0D06] dark:text-slate-100">
+                  RECEPTION WALK-IN QUEUE &amp; PARENT QR KIOSK
                 </span>
                 {pendingParentEntries.length > 0 ? (
-                  <span className="px-2.5 py-0.5 bg-orange-600 text-white rounded-full text-xs font-black animate-pulse shadow-sm">
-                    🔥 {pendingParentEntries.length} Parent(s) Waiting in Lounge
+                  <span className="px-2.5 py-0.5 bg-[#FFF3E3] text-[#9A3412] border border-[#F4BC86] rounded-md text-xs font-extrabold">
+                    {pendingParentEntries.length} Parent(s) Waiting in Lounge
                   </span>
                 ) : (
-                  <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                  <span className="text-[11px] font-extrabold text-[#065F46] dark:text-emerald-400">
                     • 0 Waiting (Lounge Clear)
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              <p className="text-[11px] font-semibold text-[#5C2B10] dark:text-slate-400 mt-0.5">
                 Lounge view is currently closed/hidden. Click "Open / Show Lounge" to view and claim waiting parents.
               </p>
             </div>
@@ -5283,104 +5803,88 @@ Warm regards,
             <button
               type="button"
               onClick={() => toggleLoungeHidden(false)}
-              className="px-4 py-2 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white rounded-xl text-xs font-black shadow-sm active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white rounded-xl text-xs font-black shadow-2xs active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer"
             >
-              <Eye size={15} />
+              <Eye size={14} />
               <span>Open / Show Lounge {pendingParentEntries.length > 0 ? `(${pendingParentEntries.length})` : ""}</span>
             </button>
           </div>
         </div>
       ) : (
         /* Full or Collapsed Lounge Card */
-        <div className={`p-4.5 rounded-2xl shadow-md transition-all border-2 ${
+        <div className={`p-4.5 rounded-2xl shadow-xs transition-all border ${
           pendingParentEntries.length > 0
-            ? "bg-gradient-to-r from-amber-500 via-orange-500 to-rose-600 text-white border-amber-300 ring-4 ring-amber-400/20"
-            : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100"
+            ? "bg-[#FFF8EE] dark:bg-slate-900 border-[#F4BC86] dark:border-orange-700 text-[#1C0D06] dark:text-slate-100"
+            : "bg-white dark:bg-slate-900 border-[#F3C89B] dark:border-slate-800 text-[#1C0D06] dark:text-slate-100"
         }`}>
           {/* Header Bar */}
           <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-            isLoungeCollapsed ? "" : "mb-3 pb-3 border-b border-black/10 dark:border-white/10"
+            isLoungeCollapsed ? "" : "mb-3 pb-3 border-b border-[#FCEBD9] dark:border-white/10"
           }`}>
             <div className="flex items-center gap-3">
-              <span className={`p-2.5 rounded-xl shrink-0 ${
+              <span className={`p-2.5 rounded-xl shrink-0 border ${
                 pendingParentEntries.length > 0
-                  ? "bg-white/20 text-white animate-bounce"
-                  : "bg-orange-100 dark:bg-orange-950/60 text-orange-600 dark:text-orange-400"
+                  ? "bg-[#FFEAD2] dark:bg-orange-950/60 text-[#9A3412] dark:text-orange-400 border-[#F4BC86] dark:border-orange-800"
+                  : "bg-[#FFF6EC] dark:bg-slate-800 text-[#9A3412] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
               }`}>
-                <Bell size={22} />
+                <Bell size={20} />
               </span>
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className={`text-sm font-black tracking-wide ${
-                    pendingParentEntries.length > 0 ? "text-white" : "text-slate-900 dark:text-white"
-                  }`}>
-                    🏛️ RECEPTION WALK-IN QUEUE & PARENT QR KIOSK
+                  <h3 className="text-sm font-black tracking-wide text-[#1C0D06] dark:text-white">
+                    RECEPTION WALK-IN QUEUE &amp; PARENT QR KIOSK
                   </h3>
                   {pendingParentEntries.length > 0 ? (
-                    <span className="px-2.5 py-0.5 bg-white text-orange-900 rounded-full text-xs font-black animate-pulse shadow-sm">
-                      🔥 {pendingParentEntries.length} Parent(s) Waiting in Lounge
+                    <span className="px-2.5 py-0.5 bg-[#FFEAD2] text-[#7F1D1D] border border-[#F4BC86] rounded-md text-xs font-black">
+                      {pendingParentEntries.length} Parent(s) Waiting in Lounge
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 rounded-full text-xs font-bold border border-emerald-300 dark:border-emerald-800">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-[#ECFDF5] dark:bg-emerald-950/60 text-[#065F46] dark:text-emerald-300 rounded-md text-xs font-extrabold border border-[#6EE7B7] dark:border-emerald-800">
+                      <span className="w-2 h-2 rounded-full bg-[#059669]" />
                       <span>Live Desk Active (0 Waiting)</span>
                     </span>
                   )}
                 </div>
-                <p className={`text-xs mt-0.5 ${
-                  pendingParentEntries.length > 0 ? "text-amber-100 font-medium" : "text-slate-500 dark:text-slate-400"
-                }`}>
+                <p className="text-xs font-semibold mt-0.5 text-[#5C2B10] dark:text-slate-400">
                   {pendingParentEntries.length > 0
                     ? isLoungeCollapsed
                       ? "Queue is minimized. Click 'Expand' to view waiting parent cards or 'Claim'."
-                      : "Parents arrived and scanned reception QR on mobile! Click '⚡ Claim & Auto-Fill Form' to pull their details directly into your admission form."
+                      : "Parents arrived and scanned reception QR on mobile. Click 'Claim Token' to pull their details directly into your admission form."
                     : "Parents visiting the school scan the Reception QR on their phone. When they submit, their card chimes and appears here in real-time."}
                 </p>
               </div>
             </div>
 
-            {/* Action & Window Control Buttons */}
+            {/* Action & Window Control Buttons - Warm Biscuit & Dark Orange Highlight */}
             <div className="flex items-center gap-1.5 flex-wrap shrink-0">
               <button
                 type="button"
                 onClick={() => setIsTokenListReportModalOpen(true)}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1 border ${
-                  pendingParentEntries.length > 0
-                    ? "bg-white/20 hover:bg-white/30 text-white border-white/30"
-                    : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                }`}
+                className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
                 title="View Day-Wise, Weekly & Monthly Total Token Count Report"
               >
-                <FileText size={13} />
-                <span>🎟️ Token Report</span>
+                <FileText size={13} className="text-[#9A3412] dark:text-orange-400" />
+                <span>Token Report</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setIsReceptionQueueModalOpen(true)}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1 border ${
-                  pendingParentEntries.length > 0
-                    ? "bg-white/20 hover:bg-white/30 text-white border-white/30"
-                    : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                }`}
+                className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
                 title={`View reception queue history (Today's claims: ${todayClaimedParentEntries.length}, All archive: ${claimedParentEntries.length})`}
               >
-                <Users size={13} />
-                <span>📋 Today's Claims ({todayClaimedParentEntries.length})</span>
+                <Users size={13} className="text-[#9A3412] dark:text-orange-400" />
+                <span>Today's Claims ({todayClaimedParentEntries.length})</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setIsDismissedLeadsModalOpen(true)}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1 border ${
-                  pendingParentEntries.length > 0
-                    ? "bg-white/20 hover:bg-white/30 text-white border-white/30"
-                    : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                }`}
+                className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
                 title={`View Dismissed Leads Archive (${dismissedParentEntries.length} archived)`}
               >
-                <FolderArchive size={13} className={pendingParentEntries.length > 0 ? "text-amber-200" : "text-amber-500"} />
-                <span>🗄️ Dismissed ({dismissedParentEntries.length})</span>
+                <FolderArchive size={13} className="text-[#9A3412] dark:text-orange-400" />
+                <span>Dismissed ({dismissedParentEntries.length})</span>
               </button>
 
               <button
@@ -5389,15 +5893,11 @@ Warm regards,
                   setParentKioskDefaultMode("print_qr");
                   setIsParentKioskModalOpen(true);
                 }}
-                className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1 ${
-                  pendingParentEntries.length > 0
-                    ? "bg-white text-orange-950 hover:bg-orange-50"
-                    : "bg-indigo-600 hover:bg-indigo-700 text-white"
-                }`}
+                className="px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFE6CC] hover:bg-[#FFD6AD] dark:bg-orange-950/60 dark:hover:bg-orange-900/60 text-[#7F1D1D] dark:text-orange-300 border-[#EA580C] dark:border-orange-800"
                 title="Open or Print Reception Self-Registration QR Kiosk Poster"
               >
-                <Smartphone size={13} className={pendingParentEntries.length > 0 ? "text-orange-600" : "text-white"} />
-                <span>📱 Poster</span>
+                <Smartphone size={13} className="text-[#9A3412] dark:text-orange-300" />
+                <span>Poster</span>
               </button>
 
               {/* Clear All Waiting Test Entries (requires confirmation alert to prevent accidental deletion) */}
@@ -5405,11 +5905,11 @@ Warm regards,
                 <button
                   type="button"
                   onClick={() => setShowClearConfirmModal(true)}
-                  className="px-2.5 py-1.5 bg-black/20 hover:bg-red-600 text-white border border-white/30 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1"
+                  className="px-2.5 py-1.5 bg-[#FFF1F2] hover:bg-[#FFE4E6] text-[#9F1239] border border-[#FECDD3] rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1"
                   title="Clear / Dismiss all currently waiting entries (with confirmation)"
                 >
                   <Trash2 size={13} />
-                  <span>🧹 Clear ({pendingParentEntries.length})</span>
+                  <span>Clear ({pendingParentEntries.length})</span>
                 </button>
               )}
 
@@ -5418,7 +5918,7 @@ Warm regards,
                 <button
                   type="button"
                   onClick={toggleLoungeMaximized}
-                  className="px-2.5 py-1.5 bg-white/20 hover:bg-white/30 text-white border border-white/30 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer active:scale-95 flex items-center gap-1"
+                  className="px-2.5 py-1.5 bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 text-[#2B1004] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer active:scale-95 flex items-center gap-1"
                   title={isLoungeMaximized ? "Switch to compact scroll view" : "Expand to full grid"}
                 >
                   {isLoungeMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
@@ -5430,14 +5930,10 @@ Warm regards,
               <button
                 type="button"
                 onClick={toggleLoungeCollapsed}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-black transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1 border ${
-                  pendingParentEntries.length > 0
-                    ? "bg-white/25 hover:bg-white/40 text-white border-white/40"
-                    : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700"
-                }`}
+                className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 text-[#2B1004] dark:text-slate-200 border-[#F3C89B] dark:border-slate-700"
                 title={isLoungeCollapsed ? "Expand queue cards" : "Minimize / Collapse queue cards"}
               >
-                {isLoungeCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+                {isLoungeCollapsed ? <ChevronDown size={14} className="text-[#9A3412]" /> : <ChevronUp size={14} className="text-[#9A3412]" />}
                 <span>{isLoungeCollapsed ? `Expand (${pendingParentEntries.length})` : "Minimize"}</span>
               </button>
 
@@ -5445,11 +5941,7 @@ Warm regards,
               <button
                 type="button"
                 onClick={() => toggleLoungeHidden(true)}
-                className={`p-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer active:scale-95 border ${
-                  pendingParentEntries.length > 0
-                    ? "bg-white/15 hover:bg-red-500/80 text-white border-white/30"
-                    : "bg-slate-100 hover:bg-red-50 dark:bg-slate-800 text-slate-500 hover:text-red-600 border-slate-200 dark:border-slate-700"
-                }`}
+                className="p-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer active:scale-95 border bg-[#FFF6EC] hover:bg-[#FFF1F2] dark:bg-slate-800 text-[#7F1D1D] hover:text-[#9F1239] border-[#F3C89B] dark:border-slate-700"
                 title="Hide Reception Lounge banner (You can reopen anytime)"
               >
                 <X size={15} />
@@ -5462,24 +5954,24 @@ Warm regards,
             <>
               {/* Sibling Admissions Alert Banner */}
               {pendingSiblingGroups.siblingGroups.length > 0 && (
-                <div className="mb-3.5 p-3.5 rounded-2xl bg-gradient-to-r from-purple-950 via-indigo-950 to-slate-900 border-2 border-purple-400 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-white">
+                <div className="mb-3.5 p-3.5 rounded-2xl bg-[#FFF3E3] dark:bg-orange-950/70 border border-[#F4BC86] dark:border-orange-700 shadow-2xs flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-[#1C0D06] dark:text-white">
                   <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-400/40 flex items-center justify-center text-xl shrink-0">
-                      👨‍👩‍👧‍👦
+                    <div className="w-10 h-10 rounded-xl bg-white dark:bg-orange-900 border border-[#F4BC86] dark:border-orange-700 flex items-center justify-center text-[#7F1D1D] dark:text-orange-200 shrink-0">
+                      <Users size={18} />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-purple-400 text-slate-950">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-[#7F1D1D] text-white">
                           Sibling Admission Group Detected
                         </span>
-                        <span className="text-xs text-purple-200 font-bold">
+                        <span className="text-xs text-[#7F1D1D] dark:text-orange-200 font-extrabold">
                           {pendingSiblingGroups.siblingGroups.length} family with multiple children in lounge
                         </span>
                       </div>
-                      <p className="text-xs font-bold text-purple-100 mt-1">
+                      <p className="text-xs font-extrabold text-[#1C0D06] dark:text-white mt-1">
                         {pendingSiblingGroups.siblingGroups[0].entries.map(e => `${e.studentName} (Token #${e.dailyTokenNo || 1}, ${e.applyingForClass})`).join(" & ")}
                       </p>
-                      <p className="text-[11px] text-purple-300">
+                      <p className="text-[11px] font-semibold text-[#5C2B10] dark:text-orange-300">
                         Parent: {pendingSiblingGroups.siblingGroups[0].entries[0].fatherName || pendingSiblingGroups.siblingGroups[0].entries[0].motherName || "Same Family"} • Contact: {pendingSiblingGroups.siblingGroups[0].entries[0].contactNo}
                       </p>
                     </div>
@@ -5487,17 +5979,17 @@ Warm regards,
                   <button
                     type="button"
                     onClick={() => handleStartJointSiblingCounselling(pendingSiblingGroups.siblingGroups[0].entries[0], pendingSiblingGroups.siblingGroups[0].entries[1])}
-                    className={`px-4 py-2.5 rounded-xl text-white font-black text-xs shadow-lg flex items-center gap-2 active:scale-95 transition-all shrink-0 cursor-pointer border ${
+                    className={`px-4 py-2 rounded-xl font-black text-xs shadow-2xs flex items-center gap-2 active:scale-95 transition-all shrink-0 cursor-pointer border ${
                       pendingUnsavedClaim
-                        ? "bg-slate-700 hover:bg-slate-600 border-amber-400/50 text-amber-200"
-                        : "bg-gradient-to-r from-purple-500 via-indigo-500 to-purple-600 hover:from-purple-400 hover:to-indigo-400 hover:shadow-purple-500/30 border-purple-300"
+                        ? "bg-[#FFF8F0] hover:bg-[#FFE8CC] border-[#E8BE92] text-[#7F1D1D]"
+                        : "bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white border-[#9A3412]"
                     }`}
                     title={pendingUnsavedClaim ? `Locked: Save ${pendingUnsavedClaim.tokenLabel} first` : "Start Joint Sibling Counselling"}
                   >
-                    {pendingUnsavedClaim ? <Lock size={14} className="text-amber-300" /> : <Zap size={14} className="fill-amber-300 text-amber-300" />}
+                    {pendingUnsavedClaim ? <Lock size={14} className="text-amber-600" /> : <Zap size={14} />}
                     <span>
                       {pendingUnsavedClaim
-                        ? `🔒 Locked (Save ${pendingUnsavedClaim.tokenLabel} First)`
+                        ? `Locked (Save ${pendingUnsavedClaim.tokenLabel} First)`
                         : `Start Joint Sibling Counselling (Tokens #${pendingSiblingGroups.siblingGroups[0].entries[0].dailyTokenNo || 1} & #${pendingSiblingGroups.siblingGroups[0].entries[1]?.dailyTokenNo || 2})`}
                     </span>
                   </button>
@@ -5510,33 +6002,32 @@ Warm regards,
                 }`}>
                   {pendingParentEntries.map(entry => (
                     <div key={entry.id} className="relative pt-3 group">
-                      {/* Prominent High-Visibility Token Header Perched on Top of Card */}
-                      <div className="absolute top-0 left-3 z-10 flex items-center gap-1 shadow-lg">
-                        <div className="flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-yellow-300 via-amber-400 to-yellow-400 text-slate-950 rounded-lg border-2 border-slate-950 font-black text-xs shadow-md tracking-wider">
-                          <span className="w-2 h-2 rounded-full bg-emerald-600 animate-ping inline-block" />
-                          <span className="text-[10px] uppercase font-black opacity-80">TOKEN</span>
-                          <span className="text-base font-black">#{entry.dailyTokenNo || 1}</span>
-                          <span className="px-1.5 py-0.2 bg-slate-950/15 rounded text-[10px] font-extrabold text-slate-950">
-                            {entry.dailyTokenNo === 1 ? "🥇 1st Arrived" : entry.dailyTokenNo === 2 ? "🥈 2nd Arrived" : entry.dailyTokenNo === 3 ? "🥉 3rd Arrived" : `${entry.dailyTokenNo}th Arrived`}
+                      {/* Clean Token Header Perched on Top of Card */}
+                      <div className="absolute top-0 left-3 z-10 flex items-center gap-1">
+                        <div className="flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-[#C2410C] to-[#9A3412] text-white rounded-lg border border-[#7C2D12] font-bold text-xs shadow-xs tracking-wide">
+                          <span className="w-2 h-2 rounded-full bg-amber-300 inline-block" />
+                          <span className="text-[10px] uppercase font-bold opacity-90">TOKEN</span>
+                          <span className="text-sm font-black">#{entry.dailyTokenNo || 1}</span>
+                          <span className="px-1.5 py-0.2 bg-white/15 rounded text-[10px] font-bold text-orange-50">
+                            {entry.dailyTokenNo === 1 ? "1st Arrived" : entry.dailyTokenNo === 2 ? "2nd Arrived" : entry.dailyTokenNo === 3 ? "3rd Arrived" : `${entry.dailyTokenNo}th Arrived`}
                           </span>
                         </div>
                       </div>
 
-                      <div className="bg-slate-900/95 backdrop-blur-md border-2 border-amber-400/60 hover:border-amber-400 rounded-2xl p-4 pt-5 flex flex-col justify-between gap-3 text-white shadow-2xl transition-all">
+                      <div className="bg-white dark:bg-slate-900 border border-[#F3C89B] dark:border-slate-700 hover:border-[#C2410C] rounded-2xl p-4 pt-5 flex flex-col justify-between gap-3 text-[#1C0D06] dark:text-white shadow-xs transition-all">
                         <div>
                           {/* Top Bar with Form Generated Date & Time */}
-                          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-white/10 flex-wrap">
-                            <span className="text-[10px] font-bold text-amber-300 uppercase tracking-wider pl-1">
+                          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[#FCEBD9] dark:border-white/10 flex-wrap">
+                            <span className="text-[10px] font-extrabold text-[#7F1D1D] dark:text-slate-400 uppercase tracking-wider pl-1">
                               Walk-in Parent Queue
                             </span>
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/40 text-amber-300 text-[10px] font-mono font-bold flex items-center gap-1 shadow-xs" title="Form Generated Date">
-                                <Calendar size={11} className="text-amber-400 shrink-0" />
-                                <span className="text-[9px] uppercase tracking-wider text-amber-200/90 font-extrabold">Generated:</span>
+                              <span className="px-2 py-0.5 rounded-md bg-[#FFF8F0] dark:bg-slate-800 border border-[#F3C89B] dark:border-slate-700 text-[#4A1C07] dark:text-slate-300 text-[10px] font-mono font-bold flex items-center gap-1" title="Form Generated Date">
+                                <Calendar size={11} className="text-[#9A3412] shrink-0" />
                                 <span>{entry.entryDate || (entry.formattedDate ? entry.formattedDate.split(" ")[0] : "") || (entry.submittedAt ? new Date(entry.submittedAt).toLocaleDateString("en-GB").replace(/\//g, "-") : "")}</span>
                               </span>
-                              <span className="px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 text-[10px] font-mono font-bold border border-slate-700 flex items-center gap-1">
-                                <Clock size={11} className="text-slate-400 shrink-0" />
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#FFF8F0] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-300 text-[10px] font-mono font-bold border border-[#F3C89B] dark:border-slate-700 flex items-center gap-1">
+                                <Clock size={11} className="text-[#9A3412] shrink-0" />
                                 <span>{entry.formattedDate && entry.formattedDate.includes(" ") ? entry.formattedDate.split(" ")[1] : (entry.submittedAt ? new Date(entry.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "Now")}</span>
                               </span>
                             </div>
@@ -5545,8 +6036,8 @@ Warm regards,
                           <div className="flex items-start justify-between gap-2">
                             <div className="w-full">
                               <div className="flex items-center gap-2 flex-wrap">
-                                <p className="text-base font-black text-amber-300">{entry.studentName}</p>
-                                <span className="px-2 py-0.5 rounded-md bg-amber-400/20 text-amber-200 text-[10px] font-bold border border-amber-400/30">
+                                <p className="text-base font-black text-[#1C0D06] dark:text-white">{entry.studentName}</p>
+                                <span className="px-2 py-0.5 rounded-md bg-[#FCEBD9] dark:bg-slate-800 text-[#7F1D1D] dark:text-slate-200 text-[10px] font-extrabold border border-[#E8BE92] dark:border-slate-700">
                                   Class: {entry.applyingForClass}
                                 </span>
                               </div>
@@ -5554,8 +6045,8 @@ Warm regards,
                               {/* Sibling detection badge */}
                               {entry.hasSibling && entry.siblingDetails && (
                                 <div className="mt-1.5 flex items-center gap-1.5">
-                                  <span className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-purple-600 to-indigo-600 text-white text-[11px] font-black flex items-center gap-1.5 shadow-sm">
-                                    <span>👨‍👩‍👧‍👦</span>
+                                  <span className="px-2.5 py-1 rounded-lg bg-[#FFF3E3] text-[#7F1D1D] border border-[#F4BC86] text-[11px] font-bold flex items-center gap-1.5">
+                                    <Users size={12} />
                                     <span>Sibling Registered: <strong>{entry.siblingDetails.studentName}</strong> (Class {entry.siblingDetails.applyingForClass})</span>
                                   </span>
                                 </div>
@@ -5571,19 +6062,19 @@ Warm regards,
                                 if (!waitingSibling || (entry.hasSibling && entry.siblingDetails)) return null;
                                 return (
                                   <div className="mt-1.5 flex items-center gap-1.5">
-                                    <span className="px-2 py-0.5 rounded-md bg-purple-500/30 border border-purple-400/50 text-purple-200 text-[10px] font-bold flex items-center gap-1">
-                                      <span>👨‍👩‍👧‍👦</span>
+                                    <span className="px-2 py-0.5 rounded-md bg-[#FFF3E3] border border-[#F4BC86] text-[#7F1D1D] text-[10px] font-bold flex items-center gap-1">
+                                      <Users size={11} />
                                       <span>Sibling in Lounge: <strong>{waitingSibling.studentName}</strong> (Token #{waitingSibling.dailyTokenNo || 2}, {waitingSibling.applyingForClass})</span>
                                     </span>
                                   </div>
                                 );
                               })()}
 
-                              <p className="text-xs text-slate-200 mt-1.5">
-                                Parent: <strong className="text-white">{entry.fatherName || entry.motherName || "Parent"}</strong>
+                              <p className="text-xs font-medium text-[#5C2B10] dark:text-slate-300 mt-1.5">
+                                Parent: <strong className="text-[#1C0D06] dark:text-white font-black">{entry.fatherName || entry.motherName || "Parent"}</strong>
                                 {entry.dateOfBirth && (
-                                  <span className="text-amber-200 font-mono font-bold ml-2">
-                                    • 🎂 DOB: {entry.dateOfBirth}
+                                  <span className="text-[#7F1D1D] dark:text-slate-400 font-mono font-semibold ml-2">
+                                    • DOB: {entry.dateOfBirth}
                                   </span>
                                 )}
                               </p>
@@ -5592,31 +6083,32 @@ Warm regards,
                               <div className="flex items-center gap-2 mt-2">
                                 <a 
                                   href={`tel:${entry.contactNo}`} 
-                                  className="text-xs text-emerald-300 font-mono font-bold hover:underline flex items-center gap-1"
+                                  className="text-xs text-[#9A3412] dark:text-orange-400 font-mono font-black hover:underline flex items-center gap-1"
                                 >
-                                  📞 {entry.contactNo}
+                                  <Phone size={12} />
+                                  <span>{entry.contactNo}</span>
                                 </a>
                                 {entry.whatsappNo && (
                                   <a 
                                     href={`https://wa.me/91${entry.whatsappNo.replace(/[^0-9]/g, '')}`} 
                                     target="_blank" 
                                     rel="noopener noreferrer"
-                                    className="text-[10px] bg-emerald-500/30 hover:bg-emerald-500/50 text-emerald-200 px-1.5 py-0.5 rounded font-bold"
+                                    className="text-[10px] bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#047857] border border-[#A7F3D0] px-1.5 py-0.5 rounded font-bold"
                                   >
                                     WhatsApp
                                   </a>
                                 )}
                               </div>
                               {entry.previousSchool && (
-                                <p className="text-[11px] text-slate-300 mt-1 truncate">
-                                  🏫 Prev: <span className="text-slate-100">{entry.previousSchool}</span>
+                                <p className="text-[11px] text-[#5C2B10] dark:text-slate-400 mt-1 truncate font-medium">
+                                  Prev: <span className="text-[#1C0D06] dark:text-slate-200 font-semibold">{entry.previousSchool}</span>
                                 </p>
                               )}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 pt-2 border-t border-white/10">
+                        <div className="flex items-center gap-2 pt-2 border-t border-[#FCEBD9] dark:border-white/10">
                           {(() => {
                             const cleanCurPhone = (entry.contactNo || "").replace(/\D/g, "");
                             const waitingSibling = pendingParentEntries.find(p => p.id !== entry.id && (
@@ -5633,15 +6125,15 @@ Warm regards,
                                 <button
                                   type="button"
                                   onClick={() => handleStartJointSiblingCounselling(entry, waitingSibling)}
-                                  className={`py-2.5 px-3 active:scale-95 rounded-xl text-xs font-black shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer ring-2 shrink-0 ${
+                                  className={`py-2 px-3 active:scale-95 rounded-xl text-xs font-extrabold shadow-2xs transition-all flex items-center justify-center gap-1.5 cursor-pointer border shrink-0 ${
                                     isJointLocked
-                                      ? "bg-slate-700 hover:bg-slate-600 text-amber-200 ring-amber-400/40"
-                                      : "bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white ring-purple-400/40"
+                                      ? "bg-[#FFF8F0] hover:bg-[#FFE8CC] text-[#7F1D1D] border-[#E8BE92]"
+                                      : "bg-[#FCEBD9] hover:bg-[#FFD9B3] text-[#7F1D1D] border-[#EA580C]"
                                   }`}
                                   title={isJointLocked ? `Locked: Save ${pendingUnsavedClaim?.tokenLabel} first` : `Start Joint Sibling Session for Token #${entry.dailyTokenNo || 1} & Token #${waitingSibling.dailyTokenNo || 2}`}
                                 >
-                                  {isJointLocked ? <Lock size={13} className="text-amber-300" /> : <Zap size={14} className="fill-amber-300 text-amber-300" />}
-                                  <span>{isJointLocked ? "🔒 Locked" : `Joint (Both #${entry.dailyTokenNo}&amp;#${waitingSibling.dailyTokenNo})`}</span>
+                                  {isJointLocked ? <Lock size={13} className="text-amber-600" /> : <Zap size={13} />}
+                                  <span>{isJointLocked ? "Locked" : `Joint (#${entry.dailyTokenNo} & #${waitingSibling.dailyTokenNo})`}</span>
                                 </button>
                               );
                             }
@@ -5657,12 +6149,10 @@ Warm regards,
                               <button
                                 type="button"
                                 onClick={() => handleClaimAndAutoFill(entry)}
-                                className={`flex-1 py-2.5 active:scale-95 rounded-xl text-xs font-black shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                                className={`flex-1 py-2 active:scale-95 rounded-xl text-xs font-black shadow-2xs transition-all flex items-center justify-center gap-1.5 cursor-pointer border ${
                                   isCardLocked
-                                    ? "bg-slate-700 hover:bg-slate-600 text-amber-200 ring-2 ring-amber-400/50"
-                                    : entry.hasSibling && entry.siblingDetails
-                                    ? "bg-gradient-to-r from-purple-600 via-indigo-600 to-emerald-600 hover:from-purple-700 hover:to-emerald-700 text-white ring-2 ring-purple-300/40"
-                                    : "bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white ring-2 ring-emerald-300/40"
+                                    ? "bg-[#FFF6EC] hover:bg-[#FFE8CC] text-[#7F1D1D] border-[#E8BE92]"
+                                    : "bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white border-[#9A3412]"
                                 }`}
                                 title={
                                   isCardLocked
@@ -5672,13 +6162,13 @@ Warm regards,
                                     : `Claim Token #${entry.dailyTokenNo || 1} exclusively: auto-fills all fields into your admission form`
                                 }
                               >
-                                {isCardLocked ? <Lock size={14} className="text-amber-300" /> : <CheckCircle2 size={16} />}
+                                {isCardLocked ? <Lock size={13} className="text-amber-600" /> : <CheckCircle2 size={15} />}
                                 <span>
                                   {isCardLocked
-                                    ? `🔒 Locked • Save ${pendingUnsavedClaim?.tokenLabel} First`
+                                    ? `Locked • Save ${pendingUnsavedClaim?.tokenLabel} First`
                                     : entry.hasSibling && entry.siblingDetails
-                                    ? `👨‍👩‍👧‍👦 Claim Sibling Token #${entry.dailyTokenNo || 1} (Both Children)`
-                                    : `⚡ Claim Token #${entry.dailyTokenNo || 1}`}
+                                    ? `Claim Sibling Token #${entry.dailyTokenNo || 1}`
+                                    : `Claim Token #${entry.dailyTokenNo || 1}`}
                                 </span>
                               </button>
                             );
@@ -5686,7 +6176,7 @@ Warm regards,
                           <button
                             type="button"
                             onClick={() => handleDismissParentEntry(entry.id)}
-                            className="p-2.5 bg-white/10 hover:bg-red-500/40 text-slate-300 hover:text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
+                            className="p-2 bg-[#FFF6EC] hover:bg-[#FFF1F2] text-[#7F1D1D] hover:text-[#9F1239] border border-[#F3C89B] rounded-xl text-xs font-bold transition-all cursor-pointer"
                             title="Dismiss if parent left lounge without meeting"
                           >
                             <X size={15} />
@@ -5697,18 +6187,18 @@ Warm regards,
                   ))}
                 </div>
               ) : (
-                /* Empty Lounge State - Clean, Professional Production Ready */
-                <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-3.5 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-dashed border-slate-300 dark:border-slate-700">
+                /* Empty Lounge State - Warm Biscuit & Dark Orange CTA */
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-3.5 bg-[#FFF8F0] dark:bg-slate-800/50 rounded-xl border border-dashed border-[#E8BE92] dark:border-slate-700">
                   <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <div className="w-10 h-10 rounded-xl bg-[#FFEAD2] dark:bg-orange-950/40 text-[#9A3412] dark:text-orange-400 border border-[#F4BC86] dark:border-orange-800 flex items-center justify-center shrink-0">
                       <School size={20} />
                     </div>
                     <div className="text-left">
-                      <p className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-2">
-                        <span>☕ Reception Lounge is Clear — Live Desk Ready</span>
-                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
+                      <p className="text-xs font-black text-[#1C0D06] dark:text-slate-200 flex items-center gap-2">
+                        <span>Reception Lounge is Clear — Live Desk Ready</span>
+                        <span className="w-2 h-2 rounded-full bg-[#C2410C] inline-block" />
                       </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      <p className="text-[11px] font-semibold text-[#5C2B10] dark:text-slate-400 mt-0.5">
                         When visiting parents scan the Reception QR Poster on their phone, their verified details will chime and appear here in real-time.
                       </p>
                     </div>
@@ -5721,10 +6211,10 @@ Warm regards,
                         setParentKioskDefaultMode("print_qr");
                         setIsParentKioskModalOpen(true);
                       }}
-                      className="w-full sm:w-auto px-4 py-2 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white rounded-xl text-xs font-black shadow-sm active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="w-full sm:w-auto px-4 py-2 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white rounded-xl text-xs font-black shadow-2xs active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      <Smartphone size={14} className="text-amber-200" />
-                      <span>📱 View / Print QR Poster</span>
+                      <Smartphone size={14} className="text-orange-100" />
+                      <span>View / Print QR Poster</span>
                     </button>
                   </div>
                 </div>
@@ -5734,49 +6224,45 @@ Warm regards,
         </div>
       )}
 
-      {/* 🌐 DEDICATED ONLINE ENQUIRIES CLAIM POOL (Web / QR Leads - ONL Series) */}
-      <div className={`p-4.5 rounded-2xl shadow-md transition-all border-2 ${
+      {/* DEDICATED ONLINE ENQUIRIES CLAIM POOL (Web / QR Leads - ONL Series) */}
+      <div className={`p-4.5 rounded-2xl shadow-xs transition-all border ${
         pendingOnlineEntries.length > 0
-          ? "bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-700 text-white border-emerald-400 ring-4 ring-emerald-400/20"
-          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100"
+          ? "bg-[#FFF8EE] dark:bg-slate-900 border-[#F4BC86] dark:border-orange-800 text-[#1C0D06] dark:text-slate-100"
+          : "bg-white dark:bg-slate-900 border-[#F3C89B] dark:border-slate-800 text-[#1C0D06] dark:text-slate-100"
       }`}>
         {/* Header Bar */}
         <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-          isOnlinePoolCollapsed ? "" : "mb-3 pb-3 border-b border-black/10 dark:border-white/10"
+          isOnlinePoolCollapsed ? "" : "mb-3 pb-3 border-b border-[#FCEBD9] dark:border-white/10"
         }`}>
           <div className="flex items-center gap-3">
-            <span className={`p-2.5 rounded-xl shrink-0 ${
+            <span className={`p-2.5 rounded-xl shrink-0 border ${
               pendingOnlineEntries.length > 0
-                ? "bg-white/20 text-white animate-pulse"
-                : "bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400"
+                ? "bg-[#FFEAD2] dark:bg-orange-950/60 text-[#9A3412] dark:text-orange-300 border-[#F4BC86] dark:border-orange-800"
+                : "bg-[#FFF6EC] dark:bg-slate-800 text-[#9A3412] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
             }`}>
-              <Globe size={22} />
+              <Globe size={20} />
             </span>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className={`text-sm font-black tracking-wide ${
-                  pendingOnlineEntries.length > 0 ? "text-white" : "text-slate-900 dark:text-white"
-                }`}>
-                  🌐 ONLINE ENQUIRY LEADS POOL (Website &amp; Social QR)
+                <h3 className="text-sm font-black tracking-wide text-[#1C0D06] dark:text-white">
+                  ONLINE ENQUIRY LEADS POOL (Website &amp; Social QR)
                 </h3>
                 {pendingOnlineEntries.length > 0 ? (
-                  <span className="px-2.5 py-0.5 bg-white text-emerald-950 rounded-full text-xs font-black animate-pulse shadow-sm">
-                    ⚡ {pendingOnlineEntries.length} Online Lead(s) Waiting for Call
+                  <span className="px-2.5 py-0.5 bg-[#FFEAD2] text-[#7F1D1D] border border-[#F4BC86] rounded-md text-xs font-black">
+                    {pendingOnlineEntries.length} Online Lead(s) Waiting for Call
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 rounded-full text-xs font-bold border border-emerald-300 dark:border-emerald-800">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-[#ECFDF5] dark:bg-emerald-950/60 text-[#065F46] dark:text-emerald-300 rounded-md text-xs font-extrabold border border-[#6EE7B7] dark:border-emerald-800">
+                    <span className="w-2 h-2 rounded-full bg-[#059669] inline-block" />
                     <span>0 Pending Online Leads (Pool Clear)</span>
                   </span>
                 )}
               </div>
-              <p className={`text-xs mt-0.5 ${
-                pendingOnlineEntries.length > 0 ? "text-emerald-100 font-medium" : "text-slate-500 dark:text-slate-400"
-              }`}>
+              <p className="text-xs font-semibold mt-0.5 text-[#5C2B10] dark:text-slate-400">
                 {pendingOnlineEntries.length > 0
                   ? isOnlinePoolCollapsed
                     ? "Online leads pool is minimized. Click 'Expand' to view and claim waiting leads."
-                    : "Parents filled form online from home. Distinct ONL numbers prevent mixing with Walk-ins. Click '⚡ Claim & Form' to contact parent."
+                    : "Parents filled form online from home. Distinct ONL numbers prevent mixing with Walk-ins. Click 'Claim & Form' to contact parent."
                   : "Leads submitted via online website links or social media QR codes appear here with distinct ONL-YYYY-XX numbers."}
               </p>
             </div>
@@ -5788,15 +6274,11 @@ Warm regards,
             <button
               type="button"
               onClick={() => setIsDismissedLeadsModalOpen(true)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1.5 border ${
-                pendingOnlineEntries.length > 0
-                  ? "bg-white/20 hover:bg-white/30 text-white border-white/30"
-                  : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700"
-              }`}
+              className="px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 text-[#2B1004] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
               title={`View Dismissed Leads & Tokens Archive (${dismissedParentEntries.length} archived)`}
             >
-              <FolderArchive size={14} className={pendingOnlineEntries.length > 0 ? "text-amber-200" : "text-amber-500"} />
-              <span>🗄️ Dismissed Archive ({dismissedParentEntries.length})</span>
+              <FolderArchive size={14} className="text-[#9A3412] dark:text-orange-400" />
+              <span>Dismissed Archive ({dismissedParentEntries.length})</span>
             </button>
 
             {/* Clear All Online Leads (Safely moves to Dismissed Archive) */}
@@ -5854,7 +6336,7 @@ Warm regards,
                     setTimeout(() => setDeleteToast(null), 3500);
                   }
                 }}
-                className="px-2.5 py-1.5 bg-black/20 hover:bg-red-600/80 text-white rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer border border-white/30 flex items-center gap-1 active:scale-95"
+                className="px-2.5 py-1.5 bg-[#FFF1F2] hover:bg-[#FFE4E6] text-[#9F1239] rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer border border-[#FECDD3] flex items-center gap-1 active:scale-95"
                 title="Archive all waiting online leads"
               >
                 <Trash2 size={13} />
@@ -5867,7 +6349,7 @@ Warm regards,
               <button
                 type="button"
                 onClick={toggleOnlinePoolMaximized}
-                className="px-2.5 py-1.5 bg-white/20 hover:bg-white/30 text-white border border-white/30 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer active:scale-95 flex items-center gap-1"
+                className="px-2.5 py-1.5 bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 text-[#2B1004] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer active:scale-95 flex items-center gap-1"
                 title={isOnlinePoolMaximized ? "Switch to compact scroll view" : "Expand to full grid"}
               >
                 {isOnlinePoolMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
@@ -5879,14 +6361,10 @@ Warm regards,
             <button
               type="button"
               onClick={toggleOnlinePoolCollapsed}
-              className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all shrink-0 cursor-pointer shadow-xs active:scale-95 flex items-center gap-1.5 border ${
-                pendingOnlineEntries.length > 0
-                  ? "bg-white/25 hover:bg-white/40 text-white border-white/40"
-                  : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700"
-              }`}
+              className="px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 text-[#2B1004] dark:text-slate-200 border-[#F3C89B] dark:border-slate-700"
               title={isOnlinePoolCollapsed ? "Expand online leads pool" : "Minimize / Collapse online leads pool"}
             >
-              {isOnlinePoolCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+              {isOnlinePoolCollapsed ? <ChevronDown size={14} className="text-[#9A3412]" /> : <ChevronUp size={14} className="text-[#9A3412]" />}
               <span>{isOnlinePoolCollapsed ? `Expand (${pendingOnlineEntries.length})` : "Minimize"}</span>
             </button>
           </div>
@@ -5903,61 +6381,61 @@ Warm regards,
                 return (
                   <div
                     key={entry.id}
-                    className="p-4 rounded-xl bg-slate-900/95 border border-emerald-400/40 text-white shadow-lg flex flex-col justify-between gap-3 relative overflow-hidden"
+                    className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-[#F3C89B] dark:border-orange-800 text-[#1C0D06] dark:text-white shadow-xs flex flex-col justify-between gap-3 relative overflow-hidden"
                   >
                     <div className="space-y-2">
                       {/* Top Row: ONL Ref & Date */}
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-black px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 border border-emerald-300 shadow-xs flex items-center gap-1.5">
+                        <span className="font-mono text-xs font-black px-2.5 py-1 rounded-lg bg-[#FFEAD2] text-[#9A3412] border border-[#F4BC86] flex items-center gap-1.5">
                           <Globe size={13} />
                           <span>#{entry.onlineRefNo || entry.id}</span>
                         </span>
-                        <span className="text-[10px] text-slate-300 font-semibold flex items-center gap-1">
-                          <Clock size={11} className="text-emerald-400" />
+                        <span className="text-[10px] text-[#5C2B10] dark:text-slate-300 font-bold flex items-center gap-1">
+                          <Clock size={11} className="text-[#C2410C]" />
                           <span>{entry.formattedDate || entry.entryDate || "Online Lead"}</span>
                         </span>
                       </div>
 
                       {/* Student Info */}
                       <div>
-                        <h4 className="text-sm font-black text-white flex items-center gap-2">
+                        <h4 className="text-sm font-black text-[#1C0D06] dark:text-white flex items-center gap-2">
                           <span>{entry.studentName}</span>
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-950 text-emerald-300 text-[10px] font-black border border-emerald-700">
+                          <span className="px-2 py-0.5 rounded-md bg-[#FCEBD9] dark:bg-slate-800 text-[#7F1D1D] dark:text-slate-200 text-[10px] font-extrabold border border-[#E8BE92] dark:border-slate-700">
                             {entry.applyingForClass}
                           </span>
                         </h4>
-                        <p className="text-xs text-slate-300 mt-1">
-                          Parent: <strong className="text-white">{entry.fatherName || entry.motherName || "Parent"}</strong>
+                        <p className="text-xs font-medium text-[#5C2B10] dark:text-slate-300 mt-1">
+                          Parent: <strong className="text-[#1C0D06] dark:text-white font-black">{entry.fatherName || entry.motherName || "Parent"}</strong>
                           {entry.contactNo && (
-                            <span className="font-mono ml-2 text-emerald-300 font-bold">
-                              📞 {entry.contactNo}
+                            <span className="font-mono ml-2 text-[#9A3412] dark:text-orange-400 font-black">
+                              • {entry.contactNo}
                             </span>
                           )}
                         </p>
                         {entry.residentialAddress && (
-                          <p className="text-[11px] text-slate-400 mt-0.5 truncate">
-                            📍 {entry.residentialAddress}
+                          <p className="text-[11px] text-[#5C2B10] dark:text-slate-400 mt-0.5 truncate">
+                            {entry.residentialAddress}
                           </p>
                         )}
                       </div>
 
                       {/* Sibling info */}
                       {entry.hasSibling && entry.siblingDetails && (
-                        <div className="p-2 rounded-lg bg-purple-950/60 border border-purple-800 text-[11px] text-purple-200">
-                          👨‍👩‍👧‍👦 Sibling: <strong>{entry.siblingDetails.studentName}</strong> ({entry.siblingDetails.applyingForClass})
+                        <div className="p-2 rounded-lg bg-[#FFF3E3] border border-[#F4BC86] text-[11px] text-[#7F1D1D]">
+                          Sibling: <strong>{entry.siblingDetails.studentName}</strong> ({entry.siblingDetails.applyingForClass})
                           {entry.siblingDetails.onlineRefNo && (
-                            <span className="font-mono ml-1 text-purple-300 font-bold">#{entry.siblingDetails.onlineRefNo}</span>
+                            <span className="font-mono ml-1 font-bold">#{entry.siblingDetails.onlineRefNo}</span>
                           )}
                         </div>
                       )}
                     </div>
 
                     {/* Actions Bar */}
-                    <div className="pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="pt-2 border-t border-[#FCEBD9] dark:border-slate-800 flex flex-wrap items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5">
                         <a
                           href={`tel:${cleanPhone}`}
-                          className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-black transition-all flex items-center gap-1 cursor-pointer"
+                          className="px-2.5 py-1.5 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#6EE7B7] rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
                           title={`Call +91 ${entry.contactNo}`}
                         >
                           <Phone size={12} />
@@ -5968,7 +6446,7 @@ Warm regards,
                             href={`https://wa.me/91${cleanPhone}?text=Dear%20Parent,%20Greetings%20from%20Birla%20Open%20Minds%20International%20School.%20Regarding%20your%20online%20admission%20enquiry%20for%20${encodeURIComponent(entry.studentName)}%20(${entry.onlineRefNo || entry.id}).`}
                             target="_blank"
                             rel="noreferrer"
-                            className="px-2.5 py-1.5 bg-green-600 hover:bg-green-700 text-white rounded-lg text-xs font-black transition-all flex items-center gap-1 cursor-pointer"
+                            className="px-2.5 py-1.5 bg-[#F0FDF4] hover:bg-[#DCFCE7] text-[#166534] border border-[#86EFAC] rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
                           >
                             <MessageSquare size={12} />
                             <span>WhatsApp</span>
@@ -5977,10 +6455,10 @@ Warm regards,
                         <button
                           type="button"
                           onClick={() => handleConvertOnlineToWalkin(entry)}
-                          className="px-2 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[10px] font-bold transition-all flex items-center gap-1 cursor-pointer"
+                          className="px-2 py-1.5 bg-[#FFF6EC] hover:bg-[#FFE8CC] text-[#2B1004] border border-[#F3C89B] rounded-lg text-[10px] font-extrabold transition-all flex items-center gap-1 cursor-pointer"
                           title="Convert online lead to campus walk-in queue"
                         >
-                          <span>🏫 To Walk-in</span>
+                          <span>To Walk-in</span>
                         </button>
                       </div>
 
@@ -5994,26 +6472,26 @@ Warm regards,
                             <button
                               type="button"
                               onClick={() => handleClaimAndAutoFill(entry)}
-                              className={`px-3 py-1.5 font-black rounded-lg text-xs transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-md ${
+                              className={`px-3 py-1.5 font-black rounded-lg text-xs transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-2xs border ${
                                 isOnlineLocked
-                                  ? "bg-slate-700 hover:bg-slate-600 text-amber-200 border border-amber-400/50"
-                                  : "bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-500 hover:to-teal-500 text-slate-950"
+                                  ? "bg-[#FFF6EC] hover:bg-[#FFE8CC] text-[#7F1D1D] border-[#E8BE92]"
+                                  : "bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white border-[#9A3412]"
                               }`}
                               title={isOnlineLocked ? `Locked: Save ${pendingUnsavedClaim?.tokenLabel} first` : "Claim this lead and open admission form"}
                             >
                               {isOnlineLocked ? (
-                                <Lock size={12} className="text-amber-300" />
+                                <Lock size={12} className="text-amber-600" />
                               ) : (
-                                <Zap size={13} className="text-slate-950 fill-slate-950" />
+                                <Zap size={13} />
                               )}
-                              <span>{isOnlineLocked ? "🔒 Locked" : "Claim & Form"}</span>
+                              <span>{isOnlineLocked ? "Locked" : "Claim & Form"}</span>
                             </button>
                           );
                         })()}
                         <button
                           type="button"
                           onClick={() => handleDismissParentEntry(entry.id)}
-                          className="p-1.5 text-slate-400 hover:text-red-400 rounded-lg transition-colors cursor-pointer"
+                          className="p-1.5 text-[#7F1D1D] hover:text-[#9F1239] rounded-lg transition-colors cursor-pointer"
                           title="Dismiss lead to Dismissed Archive"
                         >
                           <X size={14} />
@@ -6025,9 +6503,9 @@ Warm regards,
               })}
             </div>
           ) : (
-            <div className="flex items-center justify-between p-3 bg-emerald-50/50 dark:bg-slate-800/40 rounded-xl border border-dashed border-emerald-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
+            <div className="flex items-center justify-between p-3 bg-[#FFF8F0] dark:bg-slate-800/40 rounded-xl border border-dashed border-[#E8BE92] dark:border-slate-700 text-xs font-semibold text-[#5C2B10] dark:text-slate-300">
               <div className="flex items-center gap-2.5">
-                <span className="p-1.5 bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 rounded-lg">
+                <span className="p-1.5 bg-[#FFEAD2] dark:bg-orange-950 text-[#9A3412] dark:text-orange-400 border border-[#F4BC86] dark:border-orange-800 rounded-lg">
                   <Globe size={16} />
                 </span>
                 <span>All online enquiries are attended to! Online leads submitted via website or social media QR codes will chime and land here in real time.</span>
@@ -6037,27 +6515,49 @@ Warm regards,
         )}
       </div>
 
-      {/* KPI Stats Strip - Interactive 5 Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+      {/* KPI Stats Strip - Interactive 6 Metric Cards (Biscuit, Light Orange & Maroon) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {/* Card 1: Total Enquiries */}
         <button
           type="button"
           onClick={() => handleCardClick("total")}
           className={`text-left p-4 rounded-xl border shadow-sm transition-all duration-200 cursor-pointer group hover:-translate-y-0.5 hover:shadow-md ${
             selectedMetricCard === "total"
-              ? "bg-blue-50/90 dark:bg-blue-950/50 border-blue-500 ring-2 ring-blue-500/20 shadow-md"
-              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-blue-400"
+              ? "bg-[#FFF3E3] dark:bg-orange-950/50 border-[#C2410C] ring-2 ring-[#C2410C]/20 shadow-md"
+              : "bg-white dark:bg-slate-900 border-[#F2D2B1] dark:border-slate-800 hover:border-[#C2410C]"
           }`}
           title="Click to view Date-wise Total Enquiries breakdown"
         >
-          <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-bold">
-            <span className="group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+          <div className="flex items-center justify-between text-[#4A1C07] dark:text-slate-400 text-xs font-extrabold">
+            <span className="group-hover:text-[#7F1D1D] dark:group-hover:text-orange-400 transition-colors">
               {userRole === "Counsellor" ? "My Enquiries" : "Total Enquiries"}
             </span>
-            <Users size={16} className="text-blue-500 group-hover:scale-110 transition-transform" />
+            <Users size={16} className="text-[#9A3412] group-hover:scale-110 transition-transform" />
           </div>
-          <p className="text-2xl font-black text-slate-800 dark:text-white mt-2">{stats.total}</p>
-          <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-blue-600 dark:text-blue-400 font-bold">
+          <p className="text-2xl font-black text-[#1C0D06] dark:text-white mt-2 tabular-nums">{stats.total}</p>
+          <div className="mt-2 pt-1.5 border-t border-[#FCEBD9] dark:border-slate-800/80 flex items-center justify-between text-[11px] text-[#7F1D1D] dark:text-orange-400 font-extrabold">
+            <span>📅 Date Breakdown</span>
+            <span>→</span>
+          </div>
+        </button>
+
+        {/* Card 2: Open Leads */}
+        <button
+          type="button"
+          onClick={() => handleCardClick("open")}
+          className={`text-left p-4 rounded-xl border shadow-sm transition-all duration-200 cursor-pointer group hover:-translate-y-0.5 hover:shadow-md ${
+            selectedMetricCard === "open"
+              ? "bg-sky-50/90 dark:bg-sky-950/50 border-sky-600 ring-2 ring-sky-500/20 shadow-md"
+              : "bg-white dark:bg-slate-900 border-[#F2D2B1] dark:border-slate-800 hover:border-sky-500"
+          }`}
+          title="New & pending leads with no scheduled follow-up yet"
+        >
+          <div className="flex items-center justify-between text-[#4A1C07] dark:text-slate-400 text-xs font-extrabold">
+            <span className="group-hover:text-sky-700 dark:group-hover:text-sky-400 transition-colors">Open Leads</span>
+            <Inbox size={16} className="text-sky-600 group-hover:scale-110 transition-transform" />
+          </div>
+          <p className="text-2xl font-black text-sky-700 dark:text-sky-400 mt-2 tabular-nums">{stats.openLeads}</p>
+          <div className="mt-2 pt-1.5 border-t border-[#FCEBD9] dark:border-slate-800/80 flex items-center justify-between text-[11px] text-sky-700 dark:text-sky-400 font-extrabold">
             <span>📅 Date Breakdown</span>
             <span>→</span>
           </div>
@@ -6069,17 +6569,17 @@ Warm regards,
           onClick={() => handleCardClick("entrance")}
           className={`text-left p-4 rounded-xl border shadow-sm transition-all duration-200 cursor-pointer group hover:-translate-y-0.5 hover:shadow-md ${
             selectedMetricCard === "entrance"
-              ? "bg-purple-50/90 dark:bg-purple-950/50 border-purple-500 ring-2 ring-purple-500/20 shadow-md"
-              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-purple-400"
+              ? "bg-[#FFF3E3] dark:bg-purple-950/50 border-[#7F1D1D] ring-2 ring-[#7F1D1D]/20 shadow-md"
+              : "bg-white dark:bg-slate-900 border-[#F2D2B1] dark:border-slate-800 hover:border-[#7F1D1D]"
           }`}
           title="Click to view Date-wise Entrance Tests Scheduled &amp; Required"
         >
-          <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-bold">
-            <span className="group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors">Entrance Test</span>
-            <GraduationCap size={16} className="text-purple-500 group-hover:scale-110 transition-transform" />
+          <div className="flex items-center justify-between text-[#4A1C07] dark:text-slate-400 text-xs font-extrabold">
+            <span className="group-hover:text-[#7F1D1D] dark:group-hover:text-purple-400 transition-colors">Entrance Test</span>
+            <GraduationCap size={16} className="text-[#7F1D1D] group-hover:scale-110 transition-transform" />
           </div>
-          <p className="text-2xl font-black text-purple-600 dark:text-purple-400 mt-2">{stats.testRequired}</p>
-          <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-purple-600 dark:text-purple-400 font-bold">
+          <p className="text-2xl font-black text-[#7F1D1D] dark:text-purple-400 mt-2 tabular-nums">{stats.testRequired}</p>
+          <div className="mt-2 pt-1.5 border-t border-[#FCEBD9] dark:border-slate-800/80 flex items-center justify-between text-[11px] text-[#7F1D1D] dark:text-purple-400 font-extrabold">
             <span>📅 Date Breakdown</span>
             <span>→</span>
           </div>
@@ -6094,17 +6594,17 @@ Warm regards,
           }}
           className={`text-left p-4 rounded-xl border shadow-sm transition-all duration-200 cursor-pointer group hover:-translate-y-0.5 hover:shadow-md ${
             selectedMetricCard === "followup"
-              ? "bg-orange-50/90 dark:bg-orange-950/50 border-orange-500 ring-2 ring-orange-500/20 shadow-md"
-              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-orange-400"
+              ? "bg-[#FFF3E3] dark:bg-orange-950/50 border-[#C2410C] ring-2 ring-[#C2410C]/20 shadow-md"
+              : "bg-white dark:bg-slate-900 border-[#F2D2B1] dark:border-slate-800 hover:border-[#C2410C]"
           }`}
           title="Click to view Date-wise Follow-up Due & Hot Leads"
         >
-          <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-bold">
-            <span className="group-hover:text-orange-600 dark:group-hover:text-orange-400 transition-colors">Follow-up Due</span>
-            <Clock size={16} className="text-orange-500 group-hover:scale-110 transition-transform" />
+          <div className="flex items-center justify-between text-[#4A1C07] dark:text-slate-400 text-xs font-extrabold">
+            <span className="group-hover:text-[#C2410C] dark:group-hover:text-orange-400 transition-colors">Follow-up Due</span>
+            <Clock size={16} className="text-[#C2410C] group-hover:scale-110 transition-transform" />
           </div>
-          <p className="text-2xl font-black text-orange-600 dark:text-orange-400 mt-2">{stats.followUp}</p>
-          <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-orange-600 dark:text-orange-400 font-bold">
+          <p className="text-2xl font-black text-[#C2410C] dark:text-orange-400 mt-2 tabular-nums">{stats.followUp}</p>
+          <div className="mt-2 pt-1.5 border-t border-[#FCEBD9] dark:border-slate-800/80 flex items-center justify-between text-[11px] text-[#C2410C] dark:text-orange-400 font-extrabold">
             <span>📅 Date Breakdown</span>
             <span>→</span>
           </div>
@@ -6117,16 +6617,16 @@ Warm regards,
           className={`text-left p-4 rounded-xl border shadow-sm transition-all duration-200 cursor-pointer group hover:-translate-y-0.5 hover:shadow-md ${
             selectedMetricCard === "confirmed"
               ? "bg-emerald-50/90 dark:bg-emerald-950/50 border-emerald-500 ring-2 ring-emerald-500/20 shadow-md"
-              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-emerald-400"
+              : "bg-white dark:bg-slate-900 border-[#F2D2B1] dark:border-slate-800 hover:border-emerald-500"
           }`}
           title="Click to view Date-wise Confirmed Admissions"
         >
-          <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-bold">
-            <span className="group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">Confirmed</span>
-            <CheckCircle2 size={16} className="text-emerald-500 group-hover:scale-110 transition-transform" />
+          <div className="flex items-center justify-between text-[#4A1C07] dark:text-slate-400 text-xs font-extrabold">
+            <span className="group-hover:text-emerald-700 dark:group-hover:text-emerald-400 transition-colors">Confirmed</span>
+            <CheckCircle2 size={16} className="text-emerald-600 group-hover:scale-110 transition-transform" />
           </div>
-          <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-2">{stats.confirmed}</p>
-          <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-emerald-600 dark:text-emerald-400 font-bold">
+          <p className="text-2xl font-black text-emerald-700 dark:text-emerald-400 mt-2 tabular-nums">{stats.confirmed}</p>
+          <div className="mt-2 pt-1.5 border-t border-[#FCEBD9] dark:border-slate-800/80 flex items-center justify-between text-[11px] text-emerald-700 dark:text-emerald-400 font-extrabold">
             <span>📅 Date Breakdown</span>
             <span>→</span>
           </div>
@@ -6138,17 +6638,17 @@ Warm regards,
           onClick={() => handleCardClick("notInterested")}
           className={`text-left p-4 rounded-xl border shadow-sm transition-all duration-200 cursor-pointer group hover:-translate-y-0.5 hover:shadow-md ${
             selectedMetricCard === "notInterested"
-              ? "bg-rose-50/90 dark:bg-rose-950/50 border-rose-500 ring-2 ring-rose-500/20 shadow-md"
-              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-rose-400"
+              ? "bg-rose-50/90 dark:bg-rose-950/50 border-[#9F1239] ring-2 ring-[#9F1239]/20 shadow-md"
+              : "bg-white dark:bg-slate-900 border-[#F2D2B1] dark:border-slate-800 hover:border-[#9F1239]"
           }`}
           title="Click to view Date-wise Not Interested Enquiries"
         >
-          <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-bold">
-            <span className="group-hover:text-rose-600 dark:group-hover:text-rose-400 transition-colors">Not Interested</span>
-            <XCircle size={16} className="text-rose-500 group-hover:scale-110 transition-transform" />
+          <div className="flex items-center justify-between text-[#4A1C07] dark:text-slate-400 text-xs font-extrabold">
+            <span className="group-hover:text-[#9F1239] dark:group-hover:text-rose-400 transition-colors">Not Interested</span>
+            <XCircle size={16} className="text-[#9F1239] group-hover:scale-110 transition-transform" />
           </div>
-          <p className="text-2xl font-black text-rose-600 dark:text-rose-400 mt-2">{stats.notInterested}</p>
-          <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-rose-600 dark:text-rose-400 font-bold">
+          <p className="text-2xl font-black text-[#9F1239] dark:text-rose-400 mt-2 tabular-nums">{stats.notInterested}</p>
+          <div className="mt-2 pt-1.5 border-t border-[#FCEBD9] dark:border-slate-800/80 flex items-center justify-between text-[11px] text-[#9F1239] dark:text-rose-400 font-extrabold">
             <span>📅 Date Breakdown</span>
             <span>→</span>
           </div>
@@ -6166,6 +6666,8 @@ Warm regards,
                   <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
                     selectedMetricCard === "total"
                       ? "bg-blue-100 dark:bg-blue-950/80 text-blue-600"
+                      : selectedMetricCard === "open"
+                      ? "bg-sky-100 dark:bg-sky-950/80 text-sky-600"
                       : selectedMetricCard === "entrance"
                       ? "bg-purple-100 dark:bg-purple-950/80 text-purple-600"
                       : selectedMetricCard === "followup"
@@ -6175,6 +6677,7 @@ Warm regards,
                       : "bg-rose-100 dark:bg-rose-950/80 text-rose-600"
                   }`}>
                     {selectedMetricCard === "total" && <Users size={20} />}
+                    {selectedMetricCard === "open" && <Inbox size={20} />}
                     {selectedMetricCard === "entrance" && <GraduationCap size={20} />}
                     {selectedMetricCard === "followup" && <Clock size={20} />}
                     {selectedMetricCard === "confirmed" && <CheckCircle2 size={20} />}
@@ -6185,6 +6688,7 @@ Warm regards,
                     <div className="flex items-center gap-2 flex-wrap">
                       <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
                         {selectedMetricCard === "total" && (userRole === "Counsellor" ? "My Enquiries — Date-Wise Report" : "Total Enquiries — Date-Wise Report")}
+                        {selectedMetricCard === "open" && "Open Leads (Pending Decision) — Date-Wise Register"}
                         {selectedMetricCard === "entrance" && "Entrance Tests — Date-Wise Schedule & Register"}
                         {selectedMetricCard === "followup" && "Follow-up Due & Hot Leads — Date-Wise Planner"}
                         {selectedMetricCard === "confirmed" && "Confirmed Admissions — Date-Wise Enrolment Log"}
@@ -6193,6 +6697,8 @@ Warm regards,
                       <span className={`px-2.5 py-0.5 rounded-full text-xs font-black ${
                         selectedMetricCard === "total"
                           ? "bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300"
+                          : selectedMetricCard === "open"
+                          ? "bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300"
                           : selectedMetricCard === "entrance"
                           ? "bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300"
                           : selectedMetricCard === "followup"
@@ -6242,7 +6748,7 @@ Warm regards,
                 </div>
               </div>
 
-              {/* 5-Metric Quick Tab Switcher */}
+              {/* 6-Metric Quick Tab Switcher */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-1 custom-scrollbar">
                 <button
                   type="button"
@@ -6255,6 +6761,19 @@ Warm regards,
                 >
                   <Users size={13} />
                   <span>Total Enquiries ({stats.total})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleCardClick("open")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                    selectedMetricCard === "open"
+                      ? "bg-sky-600 text-white shadow-md shadow-sky-500/20"
+                      : "bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700"
+                  }`}
+                >
+                  <Inbox size={13} />
+                  <span>Open Leads ({stats.openLeads})</span>
                 </button>
 
                 <button
@@ -6730,11 +7249,93 @@ Warm regards,
                                 </div>
                               </td>
 
-                              {/* Status */}
+                              {/* Status — Click to Select / Quick Update + Entrance Test Marks & Feedback */}
                               <td className="px-4 py-3 whitespace-nowrap">
-                                <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black border ${statusConf.bg} ${statusConf.text} ${statusConf.border}`}>
-                                  {item.admissionStatus}
-                                </span>
+                                {(() => {
+                                  const normalizedStatus: AdmissionStatus =
+                                    item.admissionStatus === "Interested"
+                                      ? "Follow-up Required"
+                                      : item.admissionStatus === "Application Taken" || !item.admissionStatus
+                                        ? "Open Enquiry"
+                                        : item.admissionStatus;
+                                  const selectConf = STATUS_CONFIG[normalizedStatus] || statusConf;
+                                  const hasTestDetails = Boolean(item.entranceTestMarks || item.entranceTestResult || item.entranceTestFeedback);
+                                  return (
+                                    <div className="flex flex-col items-start gap-1.5">
+                                      <select
+                                        value={normalizedStatus}
+                                        onChange={(e) => {
+                                          const nextStatus = e.target.value as AdmissionStatus;
+                                          if (nextStatus !== normalizedStatus) {
+                                            handleQuickMetricStatusChange(item, nextStatus);
+                                          }
+                                        }}
+                                        title="Click to update status (Follow-up, Entrance Test, Confirmed, Not Interested)"
+                                        className={`px-2.5 py-1 rounded-full text-[11px] font-black border cursor-pointer focus:outline-none focus:ring-2 focus:ring-orange-500 transition-all ${selectConf.bg} ${selectConf.text} ${selectConf.border}`}
+                                      >
+                                        <option value="Open Enquiry">Open Enquiry</option>
+                                        <option value="Follow-up Required">Follow-up Required</option>
+                                        <option value="Entrance Test Required">Entrance Test Required</option>
+                                        <option value="Admission Confirmed">Admission Confirmed</option>
+                                        <option value="Not Interested">Not Interested</option>
+                                        <option value="Admission Cancelled">Admission Cancelled</option>
+                                      </select>
+
+                                      {hasTestDetails ? (
+                                        <div className="space-y-0.5 max-w-[215px] whitespace-normal">
+                                          <div className="flex items-center gap-1.5 text-[11px] leading-tight">
+                                            <span
+                                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                                item.entranceTestResult === "Qualified / Passed"
+                                                  ? "bg-emerald-500"
+                                                  : item.entranceTestResult === "Not Qualified" || item.entranceTestResult === "Absent"
+                                                    ? "bg-rose-500"
+                                                    : "bg-purple-500"
+                                              }`}
+                                            />
+                                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                              {item.entranceTestResult || "Evaluated"}
+                                            </span>
+                                            {item.entranceTestMarks && (
+                                              <>
+                                                <span className="text-slate-300 dark:text-slate-600">·</span>
+                                                <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                                                  {item.entranceTestMarks}
+                                                </span>
+                                              </>
+                                            )}
+                                            <button
+                                              type="button"
+                                              onClick={() => openEntranceTestModal(item)}
+                                              className="ml-1 text-[10px] font-semibold text-purple-600 dark:text-purple-400 hover:underline cursor-pointer"
+                                              title="Edit Entrance Test Marks, Result & Feedback"
+                                            >
+                                              Edit
+                                            </button>
+                                          </div>
+                                          {item.entranceTestFeedback && (
+                                            <p
+                                              className="text-[10.5px] text-slate-500 dark:text-slate-400 line-clamp-1"
+                                              title={item.entranceTestFeedback}
+                                            >
+                                              {item.entranceTestFeedback}
+                                            </p>
+                                          )}
+                                        </div>
+                                      ) : (normalizedStatus === "Entrance Test Required" || selectedMetricCard === "entrance") ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => openEntranceTestModal(item)}
+                                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-purple-700 dark:text-purple-300 hover:text-purple-900 dark:hover:text-purple-100 hover:underline underline-offset-2 transition-colors cursor-pointer"
+                                          title="Enter Entrance Test Marks, Result & Feedback"
+                                        >
+                                          <GraduationCap size={12} />
+                                          <span>+ Add Marks &amp; Feedback</span>
+                                        </button>
+                                      ) : null}
+                                    </div>
+                                  );
+                                })()}
                               </td>
 
                               {/* Follow-up Date */}
@@ -6752,6 +7353,16 @@ Warm regards,
                               {/* Actions */}
                               <td className="px-4 py-3 whitespace-nowrap text-right">
                                 <div className="flex items-center justify-end gap-1.5">
+                                  {(item.admissionStatus === "Entrance Test Required" || selectedMetricCard === "entrance" || Boolean(item.entranceTestMarks || item.entranceTestResult || item.entranceTestFeedback)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEntranceTestModal(item)}
+                                      className="p-1.5 bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/50 dark:hover:bg-purple-900/60 text-purple-600 dark:text-purple-300 rounded-lg transition-colors cursor-pointer"
+                                      title="Update Entrance Test Marks & Feedback"
+                                    >
+                                      <GraduationCap size={13} />
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -6837,17 +7448,17 @@ Warm regards,
 
       {/* VIEW: ENQUIRIES LIST */}
       {activeView === "list" && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+        <div className="bg-white dark:bg-slate-900 border border-[#F3C89B] dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
           {/* Filters Bar */}
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row gap-3 items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
+          <div className="p-4 border-b border-[#FCEBD9] dark:border-slate-800 flex flex-col md:flex-row gap-3 items-center justify-between bg-[#FFF8F0] dark:bg-slate-900/50">
             <div className="relative w-full md:w-80">
-              <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+              <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#9A3412]" />
               <input
                 type="text"
                 placeholder="Search Student, Parent, No, Phone..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-10 pr-4 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-orange-500 text-slate-800 dark:text-slate-200"
+                className="w-full pl-10 pr-4 py-2 bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#C2410C] text-[#1C0D06] dark:text-slate-200 placeholder:text-[#8C5230]/70"
               />
             </div>
 
@@ -6855,11 +7466,11 @@ Warm regards,
               {/* If Admin, show Counsellor filter for all 10 members */}
               {userRole !== "Counsellor" && (
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="text-xs text-slate-500 font-semibold">Counsellor:</span>
+                  <span className="text-xs text-[#7F1D1D] font-extrabold">Counsellor:</span>
                   <select
                     value={adminFilterCounsellor}
                     onChange={(e) => setAdminFilterCounsellor(e.target.value)}
-                    className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                    className="bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-[#1C0D06] dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-[#C2410C]"
                   >
                     <option value="ALL">All Counsellors ({localAccounts.length})</option>
                     {localAccounts.map((c, idx) => (
@@ -6874,20 +7485,21 @@ Warm regards,
               {/* If Counsellor, show their isolated badge, reception walk-ins pill & multi-delete status badge */}
               {userRole === "Counsellor" && activeCounsellor && (
                 <div className="flex items-center gap-2 shrink-0">
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 bg-orange-100 dark:bg-orange-950/40 border border-orange-300 dark:border-orange-800 rounded-xl text-xs font-bold text-orange-800 dark:text-orange-300">
-                    <span>🔒 {activeCounsellor.name} ({counsellorScopeEnquiries.length} Enquiries)</span>
+                  <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[#FFF3E3] dark:bg-slate-800 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-extrabold text-[#1C0D06] dark:text-slate-200">
+                    <Lock size={12} className="text-[#C2410C] dark:text-orange-400" />
+                    <span>{activeCounsellor.name} ({counsellorScopeEnquiries.length} Enquiries)</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setIsReceptionQueueModalOpen(true)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 cursor-pointer transition-all ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border flex items-center gap-1.5 cursor-pointer transition-all ${
                       pendingParentEntries.length > 0
-                        ? "bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 border-amber-400 animate-pulse shadow-sm"
-                        : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200"
+                        ? "bg-[#FFEAD2] dark:bg-orange-950/80 text-[#7F1D1D] dark:text-orange-200 border-[#EA580C] shadow-2xs"
+                        : "bg-white dark:bg-slate-800 text-[#2B1004] dark:text-slate-300 border-[#E5B88B] dark:border-slate-700 hover:bg-[#FFE8CC]"
                     }`}
                     title="Open Reception Walk-in Lounge Queue"
                   >
-                    <Bell size={13} className={pendingParentEntries.length > 0 ? "text-amber-600 animate-bounce" : "text-slate-500"} />
+                    <Bell size={13} className={pendingParentEntries.length > 0 ? "text-[#C2410C]" : "text-[#9A3412]"} />
                     <span>Reception Lounge: {pendingParentEntries.length} Waiting</span>
                   </button>
                   {pendingOnlineEntries.length > 0 && (
@@ -6896,19 +7508,19 @@ Warm regards,
                       onClick={() => {
                         setFilterChannel("ONLINE");
                       }}
-                      className="px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 cursor-pointer transition-all bg-emerald-100 dark:bg-emerald-950/80 text-emerald-900 dark:text-emerald-200 border-emerald-400 animate-pulse shadow-sm"
+                      className="px-3 py-1.5 rounded-xl text-xs font-extrabold border flex items-center gap-1.5 cursor-pointer transition-all bg-[#FFEAD2] dark:bg-orange-950/80 text-[#7F1D1D] dark:text-orange-200 border-[#F4BC86] shadow-2xs"
                       title="View Pending Online Leads"
                     >
-                      <Globe size={13} className="text-emerald-600" />
+                      <Globe size={13} className="text-[#C2410C]" />
                       <span>Online Leads: {pendingOnlineEntries.length} New</span>
                     </button>
                   )}
-                  <div className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 ${
+                  <div className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border flex items-center gap-1.5 ${
                     allowCounsellorMultiDelete
-                      ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800"
-                      : "bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800"
+                      ? "bg-[#ECFDF5] dark:bg-emerald-950/60 text-[#065F46] dark:text-emerald-300 border-[#6EE7B7] dark:border-emerald-800"
+                      : "bg-[#FFF3E3] dark:bg-slate-800 text-[#5C2B10] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
                   }`}>
-                    <ShieldCheck size={14} className={allowCounsellorMultiDelete ? "text-emerald-500" : "text-amber-500"} />
+                    <ShieldCheck size={14} className={allowCounsellorMultiDelete ? "text-[#059669]" : "text-[#9A3412]"} />
                     <span>Multi-Delete: {allowCounsellorMultiDelete ? "ENABLED" : "DISABLED BY ADMIN"}</span>
                   </div>
                 </div>
@@ -6918,14 +7530,14 @@ Warm regards,
               <select
                 value={filterAcademicYear}
                 onChange={(e) => setFilterAcademicYear(e.target.value)}
-                className={`border rounded-xl px-3 py-2 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-orange-500 shrink-0 cursor-pointer transition-all ${
+                className={`border rounded-xl px-3 py-2 text-xs font-extrabold focus:outline-none focus:ring-2 focus:ring-[#C2410C] shrink-0 cursor-pointer transition-all ${
                   filterAcademicYear !== "ALL"
-                    ? "bg-orange-50 dark:bg-orange-950/60 border-orange-400 dark:border-orange-700 text-orange-800 dark:text-orange-200"
-                    : "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                    ? "bg-[#FFE6CC] dark:bg-orange-950/60 border-[#EA580C] dark:border-orange-700 text-[#7F1D1D] dark:text-orange-200"
+                    : "bg-white dark:bg-slate-800 border-[#E5B88B] dark:border-slate-700 text-[#1C0D06] dark:text-slate-300"
                 }`}
                 title="Filter Enquiries by Academic Year"
               >
-                <option value="ALL">🎓 All Years ({counsellorScopeEnquiries.length})</option>
+                <option value="ALL">All Years ({counsellorScopeEnquiries.length})</option>
                 {academicYearOptions.map(({ year, count }) => (
                   <option key={year} value={year}>
                     AY {year} ({count})
@@ -6937,22 +7549,22 @@ Warm regards,
               <select
                 value={filterChannel}
                 onChange={(e) => setFilterChannel(e.target.value as any)}
-                className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 shrink-0 cursor-pointer"
+                className="bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-extrabold text-[#1C0D06] dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-[#C2410C] shrink-0 cursor-pointer"
                 title="Filter by Walk-in or Online Enquiry"
               >
-                <option value="ALL">🌐 All Channels</option>
-                <option value="WALKIN">🏫 Campus Walk-in (ENQ)</option>
-                <option value="ONLINE">🌐 Online Enquiry (ONL)</option>
+                <option value="ALL">All Channels</option>
+                <option value="WALKIN">Campus Walk-in (ENQ)</option>
+                <option value="ONLINE">Online Enquiry (ONL)</option>
               </select>
 
               {/* Choose Date Filter: Presets (All / Today / Yesterday) + Calendar Date Picker */}
-              <div className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 shrink-0 shadow-2xs hover:border-orange-400 dark:hover:border-orange-500 transition-all">
-                <Calendar size={14} className="text-orange-500 shrink-0" />
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-300 shrink-0">Choose Date:</span>
+              <div className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl px-2.5 py-1.5 shrink-0 shadow-2xs hover:border-[#C2410C] transition-all">
+                <Calendar size={14} className="text-[#9A3412] shrink-0" />
+                <span className="text-xs font-extrabold text-[#7F1D1D] dark:text-slate-300 shrink-0">Choose Date:</span>
                 <select
                   value={filterDatePreset}
                   onChange={(e) => handleDatePresetChange(e.target.value as any)}
-                  className="bg-transparent text-xs font-semibold text-slate-700 dark:text-slate-300 focus:outline-none cursor-pointer border-r border-slate-200 dark:border-slate-700 pr-1.5 mr-0.5"
+                  className="bg-transparent text-xs font-bold text-[#1C0D06] dark:text-slate-300 focus:outline-none cursor-pointer border-r border-[#F3C89B] dark:border-slate-700 pr-1.5 mr-0.5"
                   title="Quick date filter: Today, Yesterday, or All Dates"
                 >
                   <option value="ALL">All Dates</option>
@@ -6979,7 +7591,7 @@ Warm regards,
                       setFilterDatePreset("custom");
                     }
                   }}
-                  className="bg-transparent text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
+                  className="bg-transparent text-xs font-bold text-[#1C0D06] dark:text-slate-200 focus:outline-none cursor-pointer"
                   title="Pick specific date to filter enquiries"
                 />
 
@@ -6990,7 +7602,7 @@ Warm regards,
                       setFilterDate("");
                       setFilterDatePreset("ALL");
                     }}
-                    className="p-1 text-slate-400 hover:text-rose-500 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md transition-all cursor-pointer"
+                    className="p-1 text-[#9A3412] hover:text-rose-600 hover:bg-[#FFF3E3] dark:hover:bg-slate-700 rounded-md transition-all cursor-pointer"
                     title="Clear Date Filter"
                   >
                     <X size={13} />
@@ -7001,20 +7613,22 @@ Warm regards,
               <select
                 value={filterStatus}
                 onChange={(e) => setFilterStatus(e.target.value)}
-                className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-orange-500 shrink-0 cursor-pointer"
+                className="bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-extrabold text-[#1C0D06] dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-[#C2410C] shrink-0 cursor-pointer"
               >
                 <option value="ALL">All Statuses</option>
+                <option value="Open Enquiry">Open Enquiry</option>
                 <option value="Follow-up Required">Follow-up Required</option>
                 <option value="Application Taken">Application Taken</option>
                 <option value="Entrance Test Required">Entrance Test Required</option>
                 <option value="Admission Confirmed">Admission Confirmed</option>
                 <option value="Not Interested">Not Interested</option>
+                <option value="Admission Cancelled">Admission Cancelled</option>
               </select>
 
               <select
                 value={filterClass}
                 onChange={(e) => setFilterClass(e.target.value)}
-                className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-orange-500 shrink-0 cursor-pointer"
+                className="bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-extrabold text-[#1C0D06] dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-[#C2410C] shrink-0 cursor-pointer"
               >
                 <option value="ALL">All Classes</option>
                 {CLASS_OPTIONS.map(c => (
@@ -7025,7 +7639,7 @@ Warm regards,
               <select
                 value={filterAuditStatus}
                 onChange={(e) => setFilterAuditStatus(e.target.value)}
-                className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-orange-500 shrink-0 cursor-pointer"
+                className="bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-extrabold text-[#1C0D06] dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-[#C2410C] shrink-0 cursor-pointer"
                 title="Filter by Management Audio Review & Feedback status"
               >
                 <option value="ALL">All Audits</option>
@@ -7040,14 +7654,14 @@ Warm regards,
                 <button
                   type="button"
                   onClick={handleToggleCounsellorMultiDelete}
-                  className={`px-3 py-2 rounded-xl text-xs font-bold transition-all border flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                  className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-all border flex items-center gap-1.5 shrink-0 cursor-pointer ${
                     allowCounsellorMultiDelete
                       ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100"
-                      : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:bg-slate-200"
+                      : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-400 border-[#E5B88B] dark:border-slate-700 hover:bg-[#FFE8CC]"
                   }`}
                   title="Super Admin Control: Enable or Disable Multi-Selection Delete capability for Counsellors Department"
                 >
-                  <ShieldCheck size={14} className={allowCounsellorMultiDelete ? "text-emerald-500" : "text-slate-400"} />
+                  <ShieldCheck size={14} className={allowCounsellorMultiDelete ? "text-emerald-500" : "text-[#9A3412]"} />
                   <span>Counsellor Multi-Delete: {allowCounsellorMultiDelete ? "ENABLED" : "DISABLED"}</span>
                 </button>
               )}
@@ -7082,7 +7696,7 @@ Warm regards,
 
           {/* Multi-Selection Bulk Action Banner */}
           {canUseMultiDelete && selectedEnquiryIds.length > 0 && (
-            <div className="mx-4 my-3 p-3.5 bg-gradient-to-r from-red-600 via-rose-600 to-amber-600 text-white rounded-xl shadow-md flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2 duration-200">
+            <div className="mx-4 my-3 p-3.5 bg-gradient-to-r from-[#7F1D1D] via-[#9A3412] to-[#C2410C] text-white rounded-xl shadow-md flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2 duration-200">
               <div className="flex items-center gap-3">
                 <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/20 font-mono font-black text-sm">
                   {selectedEnquiryIds.length}
@@ -7091,7 +7705,7 @@ Warm regards,
                   <p className="font-black text-xs md:text-sm tracking-wide">
                     {selectedEnquiryIds.length === 1 ? "1 Enquiry Record Selected" : `${selectedEnquiryIds.length} Enquiry Records Selected`}
                   </p>
-                  <p className="text-[10px] md:text-[11px] text-red-100">
+                  <p className="text-[10px] md:text-[11px] text-orange-100">
                     Multi-selection active. Delete selected records permanently across Firestore & Local storage.
                   </p>
                 </div>
@@ -7108,7 +7722,7 @@ Warm regards,
                 <button
                   type="button"
                   onClick={() => setIsBulkDeleteModalOpen(true)}
-                  className="px-4 py-1.5 bg-white text-red-700 hover:bg-red-50 rounded-lg text-xs font-black shadow transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+                  className="px-4 py-1.5 bg-white text-[#7F1D1D] hover:bg-orange-50 rounded-lg text-xs font-black shadow transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
                 >
                   <Trash2 size={14} />
                   <span>Delete Selected ({selectedEnquiryIds.length})</span>
@@ -7120,7 +7734,7 @@ Warm regards,
           {/* Table */}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="bg-slate-100 dark:bg-slate-800/60 text-slate-600 dark:text-slate-400 font-bold uppercase tracking-wider text-[11px] border-b border-slate-200 dark:border-slate-800">
+              <thead className="bg-[#FCEBD9] dark:bg-slate-800/60 text-[#4A1C07] dark:text-slate-400 font-black uppercase tracking-wider text-[11px] border-b border-[#E8BE92] dark:border-slate-800">
                 <tr>
                   <th className="px-3 py-3.5 text-center shrink-0 w-16">
                     {canUseMultiDelete ? (
@@ -7129,7 +7743,7 @@ Warm regards,
                           type="checkbox"
                           checked={filteredEnquiries.length > 0 && filteredEnquiries.every(e => selectedEnquiryIds.includes(e.id))}
                           onChange={handleSelectAllEnquiries}
-                          className="w-4 h-4 rounded border-slate-300 text-orange-600 focus:ring-orange-500 cursor-pointer"
+                          className="w-4 h-4 rounded border-[#D99B66] text-[#C2410C] focus:ring-[#C2410C] cursor-pointer"
                           title="Select / Deselect All Enquiries"
                         />
                         <span>S.No</span>
@@ -7142,11 +7756,11 @@ Warm regards,
                     <button
                       type="button"
                       onClick={() => setEnquirySerialSortOrder(prev => prev === "desc" ? "asc" : "desc")}
-                      className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wider hover:text-orange-600 dark:hover:text-orange-400 transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1.5 font-black uppercase tracking-wider hover:text-[#9A3412] dark:hover:text-orange-400 transition-colors cursor-pointer"
                       title={enquirySerialSortOrder === "desc" ? "Sorted by Serial No (Latest First). Click for Oldest First." : "Sorted by Serial No (Oldest First). Click for Latest First."}
                     >
                       <span>Enquiry Info</span>
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-orange-100/80 dark:bg-orange-950/70 text-orange-700 dark:text-orange-300 text-[9px] font-black normal-case">
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FFE3C2] dark:bg-orange-950/70 text-[#7F1D1D] dark:text-orange-300 text-[9px] font-black normal-case border border-[#E8BE92] dark:border-orange-800">
                         {enquirySerialSortOrder === "desc" ? (
                           <>
                             <span>S.No</span>
@@ -7168,12 +7782,12 @@ Warm regards,
                   <th className="px-4 py-3.5 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              <tbody className="divide-y divide-[#FCEBD9] dark:divide-slate-800">
                 {filteredEnquiries.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="text-center py-12 text-slate-400">
-                      <FileText size={32} className="mx-auto mb-2 opacity-50 text-orange-500" />
-                      <p className="font-semibold text-slate-700 dark:text-slate-300">
+                    <td colSpan={7} className="text-center py-12 text-[#5C2B10]">
+                      <FileText size={32} className="mx-auto mb-2 opacity-60 text-[#C2410C]" />
+                      <p className="font-extrabold text-[#1C0D06] dark:text-slate-300">
                         {filterDate
                           ? `No enquiries found registered on ${filterDate.split("-").reverse().join("-")}.`
                           : filterAcademicYear !== "ALL"
@@ -7189,7 +7803,7 @@ Warm regards,
                             setFilterDate("");
                             setFilterDatePreset("ALL");
                           }}
-                          className="mt-3 px-3.5 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl font-bold text-xs shadow-sm transition-all cursor-pointer"
+                          className="mt-3 px-3.5 py-1.5 bg-[#C2410C] hover:bg-[#9A3412] text-white rounded-xl font-black text-xs shadow-2xs transition-all cursor-pointer"
                         >
                           Clear Date Filter (Show All Dates)
                         </button>
@@ -7197,14 +7811,14 @@ Warm regards,
                         <button
                           type="button"
                           onClick={() => setFilterAcademicYear("ALL")}
-                          className="mt-3 px-3.5 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl font-bold text-xs shadow-sm transition-all cursor-pointer"
+                          className="mt-3 px-3.5 py-1.5 bg-[#C2410C] hover:bg-[#9A3412] text-white rounded-xl font-black text-xs shadow-2xs transition-all cursor-pointer"
                         >
                           Show All Academic Years
                         </button>
                       ) : (
                         <button 
                           onClick={startNewEnquiry}
-                          className="mt-3 px-3.5 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-lg font-bold text-xs"
+                          className="mt-3 px-3.5 py-1.5 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white rounded-xl font-black text-xs shadow-2xs transition-all cursor-pointer"
                         >
                           Create First Enquiry
                         </button>
@@ -7337,7 +7951,86 @@ Warm regards,
                           <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold border ${statusConf.bg} ${statusConf.text} ${statusConf.border}`}>
                             {statusConf.label}
                           </span>
-                          {enquiry.followUpDate && (
+                          {enquiry.amountPaid && enquiry.amountPaid > 0 ? (
+                            <div className="mt-1 flex items-center gap-1 flex-wrap">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 text-[10px] font-black font-mono tabular-nums">
+                                ₹{enquiry.amountPaid.toLocaleString("en-IN")} Paid
+                              </span>
+                              {enquiry.managementVerification === "verified" && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[9px] font-black">
+                                  ✓ Verified
+                                </span>
+                              )}
+                              {enquiry.managementVerification === "flagged" && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[9px] font-black">
+                                  ⚠ Flagged
+                                </span>
+                              )}
+                            </div>
+                          ) : enquiry.admissionStatus === "Admission Confirmed" ? (
+                            <div className="mt-1">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-[9px] font-bold">
+                                Legacy / ₹0 Logged
+                              </span>
+                            </div>
+                          ) : null}
+                          {(enquiry.entranceTestMarks || enquiry.entranceTestResult || enquiry.entranceTestFeedback) ? (
+                            <div className="mt-1.5 space-y-0.5 max-w-[205px]">
+                              <div className="flex items-center gap-1.5 text-[10.5px] leading-tight">
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    enquiry.entranceTestResult === "Qualified / Passed"
+                                      ? "bg-emerald-500"
+                                      : enquiry.entranceTestResult === "Not Qualified" || enquiry.entranceTestResult === "Absent"
+                                        ? "bg-rose-500"
+                                        : "bg-purple-500"
+                                  }`}
+                                />
+                                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                  {enquiry.entranceTestResult || "Evaluated"}
+                                </span>
+                                {enquiry.entranceTestMarks && (
+                                  <>
+                                    <span className="text-slate-300 dark:text-slate-600">·</span>
+                                    <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                                      {enquiry.entranceTestMarks}
+                                    </span>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => openEntranceTestModal(enquiry)}
+                                  className="ml-0.5 text-[10px] font-semibold text-purple-600 dark:text-purple-400 hover:underline cursor-pointer"
+                                  title="Update Entrance Test Marks & Feedback"
+                                >
+                                  Edit
+                                </button>
+                              </div>
+                              {enquiry.entranceTestFeedback && (
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400 line-clamp-1" title={enquiry.entranceTestFeedback}>
+                                  {enquiry.entranceTestFeedback}
+                                </p>
+                              )}
+                            </div>
+                          ) : enquiry.admissionStatus === "Entrance Test Required" ? (
+                            <div className="mt-1">
+                              <button
+                                type="button"
+                                onClick={() => openEntranceTestModal(enquiry)}
+                                className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-purple-700 dark:text-purple-300 hover:text-purple-900 hover:underline underline-offset-2 transition-colors cursor-pointer"
+                                title="Update Entrance Test Marks & Feedback"
+                              >
+                                <GraduationCap size={11} />
+                                <span>+ Add Test Marks</span>
+                              </button>
+                            </div>
+                          ) : null}
+                          {enquiry.followUpRemarks && (
+                            <p className="text-[10px] text-[#4A1C07] dark:text-slate-300 mt-1 line-clamp-1 max-w-[180px]" title={enquiry.followUpRemarks}>
+                              💬 {enquiry.followUpRemarks}
+                            </p>
+                          )}
+                          {enquiry.followUpDate && enquiry.admissionStatus !== "Admission Confirmed" && enquiry.admissionStatus !== "Not Interested" && enquiry.admissionStatus !== "Admission Cancelled" && (
                             <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1">
                               <Clock size={11} className="text-orange-500" />
                               Follow-up: <span className="font-semibold">{enquiry.followUpDate}</span>
@@ -7424,6 +8117,16 @@ Warm regards,
                                 title="Listen to Meeting Audio in Executive Desk"
                               >
                                 <Headphones size={15} />
+                              </button>
+                            )}
+                            {(enquiry.admissionStatus === "Entrance Test Required" || enquiry.entranceTestMarks || enquiry.entranceTestResult || enquiry.entranceTestFeedback) && (
+                              <button
+                                type="button"
+                                onClick={() => openEntranceTestModal(enquiry)}
+                                className="p-1.5 text-purple-600 dark:text-purple-400 hover:bg-purple-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                                title="Update Entrance Test Marks & Feedback"
+                              >
+                                <GraduationCap size={15} />
                               </button>
                             )}
                             <button
@@ -8122,6 +8825,9 @@ Warm regards,
                             onChange={(e) => setFormData(prev => ({ ...prev, applyingForClass: e.target.value }))}
                             className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
                           >
+                            {formData.applyingForClass && !CLASS_OPTIONS.includes(formData.applyingForClass) && (
+                              <option value={formData.applyingForClass}>{formData.applyingForClass}</option>
+                            )}
                             {CLASS_OPTIONS.map(c => (
                               <option key={c} value={c}>{c}</option>
                             ))}
@@ -8137,9 +8843,15 @@ Warm regards,
                             onChange={(e) => setFormData(prev => ({ ...prev, academicYear: e.target.value }))}
                             className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-orange-600 dark:text-orange-400 focus:outline-none focus:ring-2 focus:ring-orange-500 cursor-pointer"
                           >
-                            <option value="2026-2027">2026-2027 (Current)</option>
-                            <option value="2027-2028">2027-2028 (Next Year)</option>
-                            <option value="2028-2029">2028-2029 (Advance)</option>
+                            {academicYears.map(yr => (
+                              <option key={yr} value={yr}>
+                                {yr === "2026-2027"
+                                  ? "2026-2027 (Current)"
+                                  : yr === "2027-2028"
+                                    ? "2027-2028 (Next Year)"
+                                    : `${yr} (Advance)`}
+                              </option>
+                            ))}
                           </select>
                         </div>
 
@@ -8272,8 +8984,11 @@ Warm regards,
                           Child 1 Admission Status:
                         </label>
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                          {(Object.keys(STATUS_CONFIG) as AdmissionStatus[]).map(status => {
-                            const isSelected = formData.admissionStatus === status;
+                          {FORM_STATUS_OPTIONS.map(status => {
+                            const isSelected =
+                              formData.admissionStatus === status ||
+                              (status === "Follow-up Required" && formData.admissionStatus === "Interested") ||
+                              (status === "Open Enquiry" && (formData.admissionStatus === "Application Taken" || !formData.admissionStatus));
                             const conf = STATUS_CONFIG[status];
                             return (
                               <button
@@ -8281,7 +8996,9 @@ Warm regards,
                                 key={`c1-${status}`}
                                 onClick={() => {
                                   let newFollowUp = formData.followUpDate;
-                                  if (status === "Follow-up Required" && !newFollowUp) {
+                                  if (status === "Admission Confirmed" || status === "Not Interested" || status === "Admission Cancelled" || status === "Open Enquiry") {
+                                    newFollowUp = "";
+                                  } else if (status === "Follow-up Required" && !newFollowUp) {
                                     newFollowUp = getFutureDateDMY(7);
                                   }
                                   setFormData(prev => ({ ...prev, admissionStatus: status, followUpDate: newFollowUp }));
@@ -8300,6 +9017,44 @@ Warm regards,
                             );
                           })}
                         </div>
+
+                        {(formData.admissionStatus === "Follow-up Required" || formData.admissionStatus === "Admission Confirmed" || formData.admissionStatus === "Interested") && (
+                          <div className={`mt-2.5 grid grid-cols-1 ${formData.admissionStatus === "Admission Confirmed" ? "sm:grid-cols-2" : ""} gap-2 p-2.5 bg-[#FFF6EC] dark:bg-slate-800/80 border border-[#F3C89B] dark:border-orange-800/50 rounded-xl`}>
+                            <div>
+                              <label className="block text-[10px] font-black text-[#4A1C07] dark:text-orange-200 uppercase mb-1">
+                                Remarks (Counsellor)
+                              </label>
+                              <input
+                                type="text"
+                                value={formData.followUpRemarks || ""}
+                                onChange={(e) => setFormData(prev => ({ ...prev, followUpRemarks: e.target.value }))}
+                                placeholder={formData.admissionStatus === "Admission Confirmed" ? "Confirmation / fee remarks..." : "Follow-up remarks..."}
+                                className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-lg text-[11px] font-semibold text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                              />
+                            </div>
+                            {formData.admissionStatus === "Admission Confirmed" && (
+                              <div>
+                                <label className="block text-[10px] font-black text-[#4A1C07] dark:text-orange-200 uppercase mb-1">
+                                  Amount Paid (₹ Numbers) <span className="text-[#991B1B]">*</span>
+                                </label>
+                                <div className="relative">
+                                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] font-black text-[#9A3412] dark:text-orange-400">₹</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={formData.amountPaid ? String(formData.amountPaid) : ""}
+                                    onChange={(e) => {
+                                      const digits = e.target.value.replace(/[^0-9]/g, "");
+                                      setFormData(prev => ({ ...prev, amountPaid: digits ? Number(digits) : undefined }));
+                                    }}
+                                    placeholder="0"
+                                    className="w-full pl-6 pr-2.5 py-1.5 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-lg text-[11px] font-mono font-black text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -8351,6 +9106,9 @@ Warm regards,
                             onChange={(e) => setSiblingFormData(prev => prev ? ({ ...prev, applyingForClass: e.target.value }) : null)}
                             className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
                           >
+                            {siblingFormData.applyingForClass && !CLASS_OPTIONS.includes(siblingFormData.applyingForClass) && (
+                              <option value={siblingFormData.applyingForClass}>{siblingFormData.applyingForClass}</option>
+                            )}
                             {CLASS_OPTIONS.map(c => (
                               <option key={c} value={c}>{c}</option>
                             ))}
@@ -8366,9 +9124,15 @@ Warm regards,
                             onChange={(e) => setSiblingFormData(prev => prev ? ({ ...prev, academicYear: e.target.value }) : null)}
                             className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-purple-600 dark:text-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500 cursor-pointer"
                           >
-                            <option value="2026-2027">2026-2027 (Current)</option>
-                            <option value="2027-2028">2027-2028 (Next Year)</option>
-                            <option value="2028-2029">2028-2029 (Advance)</option>
+                            {academicYears.map(yr => (
+                              <option key={yr} value={yr}>
+                                {yr === "2026-2027"
+                                  ? "2026-2027 (Current)"
+                                  : yr === "2027-2028"
+                                    ? "2027-2028 (Next Year)"
+                                    : `${yr} (Advance)`}
+                              </option>
+                            ))}
                           </select>
                         </div>
 
@@ -8527,8 +9291,11 @@ Warm regards,
                           )}
                         </div>
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                          {(Object.keys(STATUS_CONFIG) as AdmissionStatus[]).map(status => {
-                            const isSelected = siblingFormData.admissionStatus === status;
+                          {FORM_STATUS_OPTIONS.map(status => {
+                            const isSelected =
+                              siblingFormData.admissionStatus === status ||
+                              (status === "Follow-up Required" && siblingFormData.admissionStatus === "Interested") ||
+                              (status === "Open Enquiry" && (siblingFormData.admissionStatus === "Application Taken" || !siblingFormData.admissionStatus));
                             const conf = STATUS_CONFIG[status];
                             return (
                               <button
@@ -8536,7 +9303,9 @@ Warm regards,
                                 key={`c2-${status}`}
                                 onClick={() => {
                                   let newFollowUp = siblingFormData.followUpDate;
-                                  if (status === "Follow-up Required" && !newFollowUp) {
+                                  if (status === "Admission Confirmed" || status === "Not Interested" || status === "Admission Cancelled" || status === "Open Enquiry") {
+                                    newFollowUp = "";
+                                  } else if (status === "Follow-up Required" && !newFollowUp) {
                                     newFollowUp = formData.followUpDate || getFutureDateDMY(7);
                                   }
                                   setSiblingFormData(prev => prev ? ({ ...prev, admissionStatus: status, followUpDate: newFollowUp }) : null);
@@ -8552,6 +9321,44 @@ Warm regards,
                             );
                           })}
                         </div>
+
+                        {(siblingFormData.admissionStatus === "Follow-up Required" || siblingFormData.admissionStatus === "Admission Confirmed" || siblingFormData.admissionStatus === "Interested") && (
+                          <div className={`mt-2.5 grid grid-cols-1 ${siblingFormData.admissionStatus === "Admission Confirmed" ? "sm:grid-cols-2" : ""} gap-2 p-2.5 bg-[#FFF6EC] dark:bg-slate-800/80 border border-[#F3C89B] dark:border-purple-800/50 rounded-xl`}>
+                            <div>
+                              <label className="block text-[10px] font-black text-[#4A1C07] dark:text-purple-200 uppercase mb-1">
+                                Remarks (Child 2)
+                              </label>
+                              <input
+                                type="text"
+                                value={siblingFormData.followUpRemarks || ""}
+                                onChange={(e) => setSiblingFormData(prev => prev ? ({ ...prev, followUpRemarks: e.target.value }) : null)}
+                                placeholder={siblingFormData.admissionStatus === "Admission Confirmed" ? "Confirmation / fee remarks..." : "Follow-up remarks..."}
+                                className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-lg text-[11px] font-semibold text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                              />
+                            </div>
+                            {siblingFormData.admissionStatus === "Admission Confirmed" && (
+                              <div>
+                                <label className="block text-[10px] font-black text-[#4A1C07] dark:text-purple-200 uppercase mb-1">
+                                  Amount Paid (₹ Numbers) <span className="text-[#991B1B]">*</span>
+                                </label>
+                                <div className="relative">
+                                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] font-black text-purple-700 dark:text-purple-400">₹</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={siblingFormData.amountPaid ? String(siblingFormData.amountPaid) : ""}
+                                    onChange={(e) => {
+                                      const digits = e.target.value.replace(/[^0-9]/g, "");
+                                      setSiblingFormData(prev => prev ? ({ ...prev, amountPaid: digits ? Number(digits) : undefined }) : null);
+                                    }}
+                                    placeholder="0"
+                                    className="w-full pl-6 pr-2.5 py-1.5 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-lg text-[11px] font-mono font-black text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -8937,6 +9744,9 @@ Warm regards,
                         onChange={(e) => setFormData(prev => ({ ...prev, applyingForClass: e.target.value }))}
                         className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
                       >
+                        {formData.applyingForClass && !CLASS_OPTIONS.includes(formData.applyingForClass) && (
+                          <option value={formData.applyingForClass}>{formData.applyingForClass}</option>
+                        )}
                         {CLASS_OPTIONS.map(c => (
                           <option key={c} value={c}>{c}</option>
                         ))}
@@ -8952,9 +9762,15 @@ Warm regards,
                         onChange={(e) => setFormData(prev => ({ ...prev, academicYear: e.target.value }))}
                         className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-orange-600 dark:text-orange-400 focus:outline-none focus:ring-2 focus:ring-orange-500 cursor-pointer"
                       >
-                        <option value="2026-2027">2026-2027 (Current Academic Year)</option>
-                        <option value="2027-2028">2027-2028 (Next Year Advance)</option>
-                        <option value="2028-2029">2028-2029 (Future Advance)</option>
+                        {academicYears.map(yr => (
+                          <option key={yr} value={yr}>
+                            {yr === "2026-2027"
+                              ? "2026-2027 (Current Academic Year)"
+                              : yr === "2027-2028"
+                                ? "2027-2028 (Next Year Advance)"
+                                : `${yr} (Future Advance)`}
+                          </option>
+                        ))}
                       </select>
                     </div>
 
@@ -9415,17 +10231,22 @@ Warm regards,
 
                   <div className="space-y-3">
                     <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">Admission Status</label>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
                       {FORM_STATUS_OPTIONS.map(status => {
-                        const isSelected = formData.admissionStatus === status || (status === "Follow-up Required" && formData.admissionStatus === "Interested");
-                        const conf = STATUS_CONFIG[status] || STATUS_CONFIG["Follow-up Required"];
+                        const isSelected =
+                          formData.admissionStatus === status ||
+                          (status === "Follow-up Required" && formData.admissionStatus === "Interested") ||
+                          (status === "Open Enquiry" && (formData.admissionStatus === "Application Taken" || !formData.admissionStatus));
+                        const conf = STATUS_CONFIG[status] || STATUS_CONFIG["Open Enquiry"];
                         return (
                           <button
                             type="button"
                             key={status}
                             onClick={() => {
                               let newFollowUp = formData.followUpDate;
-                              if (status === "Follow-up Required" && !newFollowUp) {
+                              if (status === "Admission Confirmed" || status === "Not Interested" || status === "Admission Cancelled" || status === "Open Enquiry") {
+                                newFollowUp = "";
+                              } else if (status === "Follow-up Required" && !newFollowUp) {
                                 newFollowUp = getFutureDateDMY(7);
                               }
                               setFormData({ ...formData, admissionStatus: status, followUpDate: newFollowUp });
@@ -9443,92 +10264,270 @@ Warm regards,
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
-                    <div className={formData.admissionStatus === "Follow-up Required" ? "p-3 bg-orange-50/80 dark:bg-orange-950/20 border-2 border-orange-400 dark:border-orange-600/60 rounded-2xl shadow-sm" : ""}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                          <Calendar size={14} className="text-orange-500" />
-                          <span>Follow-up Date</span>
-                          {formData.admissionStatus === "Follow-up Required" && (
-                            <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-orange-600 text-white font-black uppercase">
-                              Alert Enabled
-                            </span>
-                          )}
-                        </label>
-                        {formData.followUpDate && (
-                          <button
-                            type="button"
-                            onClick={() => setFormData({ ...formData, followUpDate: "" })}
-                            className="text-[10px] text-slate-400 hover:text-red-500 font-bold cursor-pointer"
-                          >
-                            Clear
-                          </button>
-                        )}
+                  {/* Entrance Test Marks & Feedback (Shown when Entrance Test Required or test results already recorded) */}
+                  {(formData.admissionStatus === "Entrance Test Required" || formData.entranceTestMarks || formData.entranceTestResult || formData.entranceTestFeedback) && (
+                    <div className="p-4 rounded-2xl border-2 border-purple-300 dark:border-purple-700/70 bg-purple-50/70 dark:bg-purple-950/20 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-black uppercase tracking-wider text-purple-800 dark:text-purple-300 flex items-center gap-1.5">
+                          <GraduationCap size={15} />
+                          <span>Entrance Test Assessment (Marks &amp; Feedback)</span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-200 text-[10px] font-bold">
+                          Visible in Management &amp; Counsellor Registers
+                        </span>
                       </div>
 
-                      {/* Quick Date Presets */}
-                      <div className="flex flex-wrap items-center gap-1.5 mb-2">
-                        <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">⚡ Quick:</span>
-                        {[
-                          { label: "Tomorrow (+1D)", days: 1 },
-                          { label: "In 3 Days (+3D)", days: 3 },
-                          { label: "In 1 Week (+7D)", days: 7 },
-                          { label: "In 2 Weeks (+14D)", days: 14 }
-                        ].map(preset => {
-                          const targetDate = getFutureDateDMY(preset.days);
-                          const isSelected = formData.followUpDate === targetDate;
-                          return (
-                            <button
-                              type="button"
-                              key={preset.days}
-                              onClick={() => {
-                                setFormData({ ...formData, followUpDate: targetDate, admissionStatus: "Follow-up Required" });
-                              }}
-                              className={`px-2 py-0.5 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer border active:scale-95 ${
-                                isSelected
-                                  ? "bg-orange-600 text-white border-orange-600 shadow-sm ring-1 ring-orange-400/40"
-                                  : "bg-white dark:bg-slate-800 hover:bg-orange-100 dark:hover:bg-orange-950/60 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                              }`}
-                              title={`Set follow-up date to ${targetDate}`}
-                            >
-                              {preset.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {/* Dual Input: Text Box + Native Calendar Date Picker */}
-                      <div className="flex items-center gap-1.5">
-                        <div className="relative flex-1">
-                          <input
-                            type="text"
-                            value={formData.followUpDate}
-                            onChange={(e) => setFormData({ ...formData, followUpDate: e.target.value })}
-                            placeholder="DD-MM-YYYY"
-                            className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
-                          />
-                        </div>
-
-                        <div className="relative shrink-0" title="Open Calendar Picker">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
+                            Test Date
+                          </label>
                           <input
                             type="date"
-                            value={dmyToYmd(formData.followUpDate)}
-                            onChange={(e) => {
-                              const selectedDMY = ymdToDmy(e.target.value);
-                              setFormData({ ...formData, followUpDate: selectedDMY, admissionStatus: "Follow-up Required" });
-                            }}
-                            className="w-9 h-8 p-1 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs cursor-pointer focus:outline-none focus:ring-2 focus:ring-orange-500"
+                            value={dmyToYmd(formData.entranceTestDate)}
+                            onChange={(e) => setFormData({ ...formData, entranceTestDate: ymdToDmy(e.target.value) })}
+                            className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
+                            Test Result
+                          </label>
+                          <select
+                            value={formData.entranceTestResult || "Pending"}
+                            onChange={(e) => setFormData({ ...formData, entranceTestResult: e.target.value as EntranceTestResult })}
+                            className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                          >
+                            <option value="Pending">Pending</option>
+                            <option value="Qualified / Passed">Qualified / Passed</option>
+                            <option value="Needs Support">Needs Support</option>
+                            <option value="Not Qualified">Not Qualified</option>
+                            <option value="Absent">Absent</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
+                            Marks / Score
+                          </label>
+                          <input
+                            type="text"
+                            value={formData.entranceTestMarks || ""}
+                            onChange={(e) => setFormData({ ...formData, entranceTestMarks: e.target.value })}
+                            placeholder="e.g. 42/50 or 85%"
+                            className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
                           />
                         </div>
                       </div>
 
-                      {formData.admissionStatus === "Follow-up Required" && (
-                        <p className="text-[10px] text-orange-700 dark:text-orange-300 mt-1.5 font-medium flex items-center gap-1">
-                          <span>🔔</span>
-                          <span>Will automatically pop up in your morning <strong>Follow-up Calls Alert</strong> on this date.</span>
-                        </p>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
+                          Evaluator / Teacher Feedback
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={formData.entranceTestFeedback || ""}
+                          onChange={(e) => setFormData({ ...formData, entranceTestFeedback: e.target.value })}
+                          placeholder="e.g. Strong in Maths & reasoning; ready for Grade 6..."
+                          className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500 resize-none"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Counsellor Remarks (Always) + Fee Payment Entry (Only when Admission Confirmed) */}
+                  <div className={`p-4 rounded-2xl border-2 transition-all ${
+                    formData.admissionStatus === "Admission Confirmed"
+                      ? "bg-[#FFF6EC] dark:bg-orange-950/30 border-[#C2410C] dark:border-orange-600 shadow-sm"
+                      : "bg-[#FFF8F0] dark:bg-slate-800/60 border-[#F3C89B] dark:border-slate-700"
+                  }`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <span className="text-xs font-black uppercase tracking-wider text-[#7F1D1D] dark:text-orange-300">
+                        {formData.admissionStatus === "Admission Confirmed"
+                          ? "Admission Confirmation Remarks & Fee Payment Entry"
+                          : "Follow-up Remarks"}
+                      </span>
+                      {formData.admissionStatus === "Admission Confirmed" ? (
+                        <span className="px-2.5 py-0.5 rounded-md bg-[#C2410C] text-white text-[10px] font-black uppercase">
+                          Amount Paid Required (&gt; ₹0) to Confirm
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-md bg-[#FFE6CC] dark:bg-slate-700 text-[#7F1D1D] dark:text-orange-200 text-[10px] font-bold">
+                          Counsellor Notes / Remarks
+                        </span>
                       )}
                     </div>
+
+                    <div className={`grid grid-cols-1 ${formData.admissionStatus === "Admission Confirmed" ? "md:grid-cols-2" : ""} gap-3.5`}>
+                      <div>
+                        <label className="block text-xs font-extrabold text-[#1C0D06] dark:text-slate-200 mb-1.5">
+                          {formData.admissionStatus === "Admission Confirmed" ? "1. Counsellor Remarks" : "Counsellor Remarks"}
+                        </label>
+                        <input
+                          type="text"
+                          value={formData.followUpRemarks || ""}
+                          onChange={(e) => setFormData({ ...formData, followUpRemarks: e.target.value })}
+                          placeholder={
+                            formData.admissionStatus === "Admission Confirmed"
+                              ? "e.g. Parent visited Accounts & paid registration / Term-1 fee..."
+                              : "e.g. Parent asked for callback / campus tour / fee details..."
+                          }
+                          className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-semibold text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#C2410C]"
+                        />
+                      </div>
+
+                      {formData.admissionStatus === "Admission Confirmed" && (
+                        <div>
+                          <div className="flex items-center justify-between mb-1.5">
+                            <label className="block text-xs font-extrabold text-[#1C0D06] dark:text-slate-200">
+                              2. Amount Paid (₹ Only Numbers) <span className="text-[#991B1B] ml-1">*</span>
+                            </label>
+                            {formData.amountPaid && formData.amountPaid > 0 ? (
+                              <span className="text-[11px] font-black text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
+                                ₹{formData.amountPaid.toLocaleString("en-IN")}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="relative">
+                            <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-black text-[#9A3412] dark:text-orange-400">
+                              ₹
+                            </span>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              value={formData.amountPaid && formData.amountPaid > 0 ? String(formData.amountPaid) : ""}
+                              onChange={(e) => {
+                                const digitsOnly = e.target.value.replace(/[^0-9]/g, "");
+                                setFormData({
+                                  ...formData,
+                                  amountPaid: digitsOnly ? Number(digitsOnly) : undefined
+                                });
+                              }}
+                              placeholder="Enter numeric amount e.g. 25000"
+                              className="w-full pl-8 pr-3.5 py-2.5 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-mono font-black text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#C2410C]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+                    {formData.admissionStatus === "Admission Confirmed" || formData.admissionStatus === "Not Interested" || formData.admissionStatus === "Admission Cancelled" ? (
+                      <div className={`p-3.5 rounded-2xl border flex flex-col justify-center ${
+                        formData.admissionStatus === "Admission Confirmed"
+                          ? "bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-700/60"
+                          : formData.admissionStatus === "Admission Cancelled"
+                            ? "bg-rose-50/80 dark:bg-rose-950/30 border-rose-300 dark:border-rose-700/60"
+                            : "bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700"
+                      }`}>
+                        <div className="flex items-center gap-2">
+                          <CheckCircle2 size={15} className={formData.admissionStatus === "Admission Confirmed" ? "text-emerald-600 dark:text-emerald-400 shrink-0" : formData.admissionStatus === "Admission Cancelled" ? "text-rose-600 dark:text-rose-400 shrink-0" : "text-slate-500 shrink-0"} />
+                          <span className={`text-xs font-black ${formData.admissionStatus === "Admission Confirmed" ? "text-emerald-800 dark:text-emerald-300" : formData.admissionStatus === "Admission Cancelled" ? "text-rose-800 dark:text-rose-300" : "text-slate-700 dark:text-slate-300"}`}>
+                            Follow-up Not Required
+                          </span>
+                        </div>
+                        <p className={`text-[11px] font-medium mt-1 ${formData.admissionStatus === "Admission Confirmed" ? "text-emerald-700 dark:text-emerald-400" : formData.admissionStatus === "Admission Cancelled" ? "text-rose-700 dark:text-rose-400" : "text-slate-500 dark:text-slate-400"}`}>
+                          {formData.admissionStatus === "Admission Confirmed"
+                            ? "Admission Confirmed — follow-up date & call reminders automatically closed."
+                            : formData.admissionStatus === "Admission Cancelled"
+                              ? "Admission Cancelled — counted under cancelled admissions."
+                              : "Marked Not Interested — follow-up schedule closed."}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className={formData.admissionStatus === "Follow-up Required" ? "p-3 bg-orange-50/80 dark:bg-orange-950/20 border-2 border-orange-400 dark:border-orange-600/60 rounded-2xl shadow-sm" : ""}>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                            <Calendar size={14} className="text-orange-500" />
+                            <span>Follow-up Date</span>
+                            {formData.admissionStatus === "Follow-up Required" && (
+                              <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-orange-600 text-white font-black uppercase">
+                                Alert Enabled
+                              </span>
+                            )}
+                          </label>
+                          {formData.followUpDate && (
+                            <button
+                              type="button"
+                              onClick={() => setFormData({ ...formData, followUpDate: "" })}
+                              className="text-[10px] text-slate-400 hover:text-red-500 font-bold cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Quick Date Presets */}
+                        <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                          <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">⚡ Quick:</span>
+                          {[
+                            { label: "Tomorrow (+1D)", days: 1 },
+                            { label: "In 3 Days (+3D)", days: 3 },
+                            { label: "In 1 Week (+7D)", days: 7 },
+                            { label: "In 2 Weeks (+14D)", days: 14 }
+                          ].map(preset => {
+                            const targetDate = getFutureDateDMY(preset.days);
+                            const isSelected = formData.followUpDate === targetDate;
+                            return (
+                              <button
+                                type="button"
+                                key={preset.days}
+                                onClick={() => {
+                                  setFormData({ ...formData, followUpDate: targetDate, admissionStatus: "Follow-up Required" });
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer border active:scale-95 ${
+                                  isSelected
+                                    ? "bg-orange-600 text-white border-orange-600 shadow-sm ring-1 ring-orange-400/40"
+                                    : "bg-white dark:bg-slate-800 hover:bg-orange-100 dark:hover:bg-orange-950/60 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                                }`}
+                                title={`Set follow-up date to ${targetDate}`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Dual Input: Text Box + Native Calendar Date Picker */}
+                        <div className="flex items-center gap-1.5">
+                          <div className="relative flex-1">
+                            <input
+                              type="text"
+                              value={formData.followUpDate}
+                              onChange={(e) => setFormData({ ...formData, followUpDate: e.target.value })}
+                              placeholder="DD-MM-YYYY"
+                              className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                            />
+                          </div>
+
+                          <div className="relative shrink-0" title="Open Calendar Picker">
+                            <input
+                              type="date"
+                              value={dmyToYmd(formData.followUpDate)}
+                              onChange={(e) => {
+                                const selectedDMY = ymdToDmy(e.target.value);
+                                setFormData({ ...formData, followUpDate: selectedDMY, admissionStatus: "Follow-up Required" });
+                              }}
+                              className="w-9 h-8 p-1 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs cursor-pointer focus:outline-none focus:ring-2 focus:ring-orange-500"
+                            />
+                          </div>
+                        </div>
+
+                        {formData.admissionStatus === "Follow-up Required" ? (
+                          <p className="text-[10px] text-orange-700 dark:text-orange-300 mt-1.5 font-medium flex items-center gap-1">
+                            <span>🔔</span>
+                            <span>Will automatically pop up in your morning <strong>Follow-up Calls Alert</strong> on this date.</span>
+                          </p>
+                        ) : formData.admissionStatus === "Open Enquiry" ? (
+                          <p className="text-[10px] text-sky-700 dark:text-sky-300 mt-1.5 font-medium">
+                            Kept in <strong>Open Leads</strong> with no auto follow-up. Pick a date only if callback is required.
+                          </p>
+                        ) : null}
+                      </div>
+                    )}
 
                     <div>
                       <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -9602,7 +10601,7 @@ Warm regards,
                 <span className="w-6 h-6 rounded-full bg-orange-600 text-white flex items-center justify-center font-bold text-xs">7</span>
                 <h3 className="text-sm font-black uppercase text-slate-900 dark:text-white tracking-wider flex items-center gap-2">
                   <span>PARENT COUNSELLING MEETING AUDIO RECORDING</span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#FFF0DB] dark:bg-orange-950 text-[#800020] dark:text-orange-300 border border-[#F3C89B] dark:border-orange-800 text-[10px] font-bold">
                     Management Quality Review
                   </span>
                 </h3>
@@ -9621,10 +10620,7 @@ Warm regards,
                 counsellorId={formData.counsellorId || (activeCounsellor?.id || "COUNSELLOR-01")}
                 counsellorName={formData.counsellorName || (activeCounsellor?.name || "Admissions Counsellor")}
                 existingAudio={formData.audioRecording}
-                onRecordingStateChange={(st) => {
-                  recorderStateRef.current = st;
-                  setRecorderLiveState(st);
-                }}
+                onRecordingStateChange={handleRecordingStateChange}
                 onSaveAudio={(audioRec) => {
                   const latestForm = formDataRef.current;
                   const latestSib = siblingFormDataRef.current;
@@ -9948,14 +10944,16 @@ Warm regards,
               <div className="p-2 space-y-2">
                 <div className="flex gap-4 flex-wrap">
                   {[
+                    "Open Enquiry",
                     "Follow-up Required",
                     "Application Taken",
                     "Entrance Test Required",
                     "Admission Confirmed",
-                    "Not Interested"
+                    "Not Interested",
+                    "Admission Cancelled"
                   ].map(status => (
                     <span key={status}>
-                      [ {(selectedEnquiry.admissionStatus === status || (status === "Follow-up Required" && selectedEnquiry.admissionStatus === "Interested")) ? "✓" : " "} ] {status}
+                      [ {(selectedEnquiry.admissionStatus === status || (status === "Follow-up Required" && selectedEnquiry.admissionStatus === "Interested") || (status === "Open Enquiry" && !selectedEnquiry.admissionStatus)) ? "✓" : " "} ] {status}
                     </span>
                   ))}
                 </div>
@@ -10328,6 +11326,56 @@ Warm regards,
               <p className="text-slate-600 dark:text-slate-300">
                 <strong>Follow-up Date:</strong> {inspectingEnquiry.followUpDate || "Not scheduled"}
               </p>
+              {(inspectingEnquiry.admissionStatus === "Entrance Test Required" || inspectingEnquiry.entranceTestMarks || inspectingEnquiry.entranceTestResult || inspectingEnquiry.entranceTestFeedback) && (
+                <div className="p-2.5 bg-purple-50/80 dark:bg-purple-950/30 rounded-xl border border-purple-200 dark:border-purple-800 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] font-black uppercase text-purple-800 dark:text-purple-300 flex items-center gap-1">
+                      <GraduationCap size={12} />
+                      <span>Entrance Test Assessment</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openEntranceTestModal(inspectingEnquiry)}
+                      className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-black cursor-pointer transition-all"
+                    >
+                      {(inspectingEnquiry.entranceTestMarks || inspectingEnquiry.entranceTestFeedback) ? "Edit Marks / Feedback" : "+ Update Marks / Feedback"}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    <div>
+                      <span className="text-[10px] text-slate-500 block font-bold">Result</span>
+                      <span className="font-black text-purple-900 dark:text-purple-200">{inspectingEnquiry.entranceTestResult || "Pending"}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-500 block font-bold">Marks / Score</span>
+                      <span className="font-mono font-black text-slate-900 dark:text-white">{inspectingEnquiry.entranceTestMarks || "—"}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-500 block font-bold">Test Date</span>
+                      <span className="font-mono font-bold text-slate-700 dark:text-slate-300">{inspectingEnquiry.entranceTestDate || "—"}</span>
+                    </div>
+                  </div>
+                  {inspectingEnquiry.entranceTestFeedback && (
+                    <p className="text-xs text-slate-700 dark:text-slate-200">
+                      <strong>Feedback:</strong> {inspectingEnquiry.entranceTestFeedback}
+                    </p>
+                  )}
+                </div>
+              )}
+              {(inspectingEnquiry.amountPaid && inspectingEnquiry.amountPaid > 0 || inspectingEnquiry.followUpRemarks) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 bg-white/90 dark:bg-slate-900/70 rounded-xl border border-[#F3C89B] dark:border-slate-700">
+                  <div>
+                    <span className="text-[10px] font-black uppercase text-[#7F1D1D] dark:text-orange-300 block">Counsellor Remarks</span>
+                    <span className="text-xs font-semibold text-[#1C0D06] dark:text-slate-200">{inspectingEnquiry.followUpRemarks || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black uppercase text-[#7F1D1D] dark:text-orange-300 block">Amount Paid (₹)</span>
+                    <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
+                      {inspectingEnquiry.amountPaid && inspectingEnquiry.amountPaid > 0 ? `₹${inspectingEnquiry.amountPaid.toLocaleString("en-IN")}` : "₹0"}
+                    </span>
+                  </div>
+                </div>
+              )}
               <p className="text-slate-600 dark:text-slate-300">
                 <strong>Assigned Counsellor:</strong> {inspectingEnquiry.counsellorName} ({inspectingEnquiry.counsellorId})
               </p>
@@ -10783,11 +11831,7 @@ Warm regards,
         currentCounsellorId={activeCounsellor?.id}
         userRole={userRole}
         isCloudSynced={firestoreParentsSyncedRef.current}
-        lockedByPendingClaim={pendingUnsavedClaim ? {
-          tokenLabel: pendingUnsavedClaim.tokenLabel,
-          studentName: pendingUnsavedClaim.studentLabel,
-          entryIds: pendingUnsavedClaim.entries.map(e => e.id)
-        } : null}
+        lockedByPendingClaim={lockedByPendingClaimProp}
       />
 
       {/* Day-Wise, Weekly & Monthly Token List Report Modal */}
@@ -10812,11 +11856,7 @@ Warm regards,
           onPermanentDelete={handlePermanentDeleteEntry}
           currentCounsellorName={activeCounsellor?.name}
           userRole={userRole}
-          lockedByPendingClaim={pendingUnsavedClaim ? {
-            tokenLabel: pendingUnsavedClaim.tokenLabel,
-            studentName: pendingUnsavedClaim.studentLabel,
-            entryIds: pendingUnsavedClaim.entries.map(e => e.id)
-          } : null}
+          lockedByPendingClaim={lockedByPendingClaimProp}
         />
       )}
 
@@ -11083,7 +12123,9 @@ Warm regards,
                 </div>
                 <div>
                   <h3 className="text-base font-black text-slate-900 dark:text-white">
-                    Reschedule Follow-up
+                    {reschedulingEnquiry.admissionStatus === "Follow-up Required" || reschedulingEnquiry.admissionStatus === "Interested"
+                      ? "Reschedule Follow-up"
+                      : "Schedule Follow-up Date"}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {reschedulingEnquiry.studentName} (Class {reschedulingEnquiry.applyingForClass})
@@ -11158,25 +12200,48 @@ Warm regards,
               </div>
             </div>
 
-            {/* Call Reason / Note */}
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                Note / Parent Remark (Optional):
-              </label>
-              <input
-                type="text"
-                value={rescheduleNote}
-                onChange={(e) => setRescheduleNote(e.target.value)}
-                placeholder="e.g. Parent requested callback after salary / out of station"
-                className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
-              />
+            {/* 2 Columns: Counsellor Remarks & Amount Paid (Numbers Only) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-[#FFF6EC] dark:bg-slate-800/70 border border-[#F3C89B] dark:border-slate-700 rounded-2xl">
+              <div>
+                <label className="block text-xs font-extrabold text-[#1C0D06] dark:text-slate-200 mb-1">
+                  1. Counsellor Remarks
+                </label>
+                <input
+                  type="text"
+                  value={rescheduleNote}
+                  onChange={(e) => setRescheduleNote(e.target.value)}
+                  placeholder="Parent response / callback reason..."
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-semibold text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-extrabold text-[#1C0D06] dark:text-slate-200 mb-1">
+                  2. Amount Paid (₹ Numbers Only)
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-black text-[#9A3412] dark:text-orange-400">₹</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={rescheduleAmountPaid}
+                    onChange={(e) => setRescheduleAmountPaid(e.target.value.replace(/[^0-9]/g, ""))}
+                    placeholder="Optional (e.g. 10000)"
+                    className="w-full pl-7 pr-3 py-2 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-mono font-black text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                </div>
+              </div>
             </div>
 
             {/* Actions */}
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => setReschedulingEnquiry(null)}
+                onClick={() => {
+                  setReschedulingEnquiry(null);
+                  setRescheduleAmountPaid("");
+                }}
                 className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
               >
                 Cancel
@@ -11185,12 +12250,748 @@ Warm regards,
                 type="button"
                 onClick={() => {
                   const targetDMY = ymdToDmy(rescheduleCustomDate);
-                  handleApplyReschedule(reschedulingEnquiry, targetDMY, rescheduleNote);
+                  handleApplyReschedule(
+                    reschedulingEnquiry,
+                    targetDMY,
+                    rescheduleNote,
+                    rescheduleAmountPaid ? Number(rescheduleAmountPaid) : undefined
+                  );
                 }}
-                className="px-5 py-2.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white rounded-xl text-xs font-black shadow-md transition-all cursor-pointer flex items-center gap-1.5"
+                className="px-5 py-2.5 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white rounded-xl text-xs font-black shadow-md transition-all cursor-pointer flex items-center gap-1.5"
               >
                 <Check size={14} />
                 <span>Save Rescheduled Date</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: 2-COLUMN CONFIRM ADMISSION (REMARKS + NUMERIC AMOUNT PAID REQUIRED) */}
+      {confirmingEnquiry && (
+        <div className="fixed inset-0 z-[100] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border-2 border-[#F3C89B] dark:border-orange-800/60 rounded-3xl max-w-xl w-full p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between pb-3 border-b border-[#F5DEC2] dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-[#C2410C] text-white flex items-center justify-center font-bold shadow-sm">
+                  <CheckCircle2 size={20} />
+                </div>
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-[#7F1D1D] dark:text-orange-400 block">
+                    Confirm Admission Verification
+                  </span>
+                  <h3 className="text-base font-black text-[#1C0D06] dark:text-white">
+                    {confirmingEnquiry.studentName} ({confirmingEnquiry.enquiryNo})
+                  </h3>
+                  <p className="text-xs font-semibold text-[#5C2B10] dark:text-slate-400">
+                    Class {confirmingEnquiry.applyingForClass} • {confirmingEnquiry.fatherName || confirmingEnquiry.motherName || "Parent"} • {confirmingEnquiry.contactNo}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmingEnquiry(null)}
+                className="p-1.5 text-[#7F1D1D] hover:bg-[#FFF6EC] dark:text-slate-400 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-3 bg-[#FFF8F0] dark:bg-orange-950/30 border border-[#F3C89B] dark:border-orange-800/50 rounded-xl text-xs font-semibold text-[#4A1C07] dark:text-orange-200">
+              Admission confirm cheyalante <strong>Counsellor Remarks</strong> mariyu <strong>Amount Paid (₹ Only Numbers &gt; 0)</strong> compulsory enter cheyali. Idi direct ga Management Portal lo kanipistundi.
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 p-4 bg-[#FFF6EC] dark:bg-slate-800/70 border border-[#F3C89B] dark:border-slate-700 rounded-2xl">
+              <div>
+                <label className="block text-xs font-black text-[#1C0D06] dark:text-slate-200 mb-1.5">
+                  1. Counsellor Remarks <span className="text-[#991B1B]">*</span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={confirmRemarks}
+                  onChange={(e) => setConfirmRemarks(e.target.value)}
+                  placeholder="e.g. Parent paid registration & term-1 fee at Accounts desk..."
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-[#E5B88B] dark:border-slate-700 rounded-xl text-xs font-semibold text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#C2410C] resize-none"
+                />
+              </div>
+
+              <div className="flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-black text-[#1C0D06] dark:text-slate-200">
+                      2. Amount Paid (₹ Numbers Only) <span className="text-[#991B1B]">*</span>
+                    </label>
+                  </div>
+                  <div className="relative">
+                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-base font-black text-[#9A3412] dark:text-orange-400">
+                      ₹
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      autoFocus
+                      value={confirmAmountPaid}
+                      onChange={(e) => setConfirmAmountPaid(e.target.value.replace(/[^0-9]/g, ""))}
+                      placeholder="e.g. 25000"
+                      className="w-full pl-8 pr-3 py-2.5 bg-white dark:bg-slate-900 border-2 border-[#E5B88B] dark:border-slate-700 rounded-xl text-sm font-mono font-black text-[#1C0D06] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#C2410C]"
+                    />
+                  </div>
+                </div>
+
+                <div className="mt-2 p-2 rounded-xl bg-white dark:bg-slate-900 border border-[#F3C89B] dark:border-slate-700 flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#5C2B10] dark:text-slate-400">Entered Fee:</span>
+                  <span className={`font-mono font-black tabular-nums ${Number(confirmAmountPaid) > 0 ? "text-emerald-700 dark:text-emerald-400" : "text-[#991B1B]"}`}>
+                    ₹{(Number(confirmAmountPaid) || 0).toLocaleString("en-IN")}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#F5DEC2] dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setConfirmingEnquiry(null)}
+                className="px-4 py-2 bg-[#FFF6EC] hover:bg-[#FFE6CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!confirmRemarks.trim() || !(Number(confirmAmountPaid) > 0)}
+                onClick={() => {
+                  handleQuickConfirmAdmission(
+                    confirmingEnquiry,
+                    confirmRemarks,
+                    Number(confirmAmountPaid)
+                  );
+                }}
+                className="px-5 py-2.5 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl text-xs font-black shadow-md transition-all cursor-pointer flex items-center gap-1.5"
+              >
+                <CheckCircle2 size={14} />
+                <span>Confirm Admission</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: QUICK MARK NOT INTERESTED */}
+      {notInterestedEnquiry && (
+        <div className="fixed inset-0 z-[100] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border-2 border-rose-200 dark:border-rose-900/60 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-rose-100 dark:bg-rose-950/80 text-rose-600 dark:text-rose-400 flex items-center justify-center font-bold">
+                  <XCircle size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white">
+                    Mark Not Interested
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {notInterestedEnquiry.studentName} ({notInterestedEnquiry.enquiryNo})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotInterestedEnquiry(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                Select or Enter Reason:
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  "Opted for another school",
+                  "High Fees",
+                  "Distance / Transport issue",
+                  "Relocation / Postponed"
+                ].map(preset => (
+                  <button
+                    type="button"
+                    key={preset}
+                    onClick={() => setNotInterestedReason(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      notInterestedReason === preset
+                        ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                        : "bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-rose-400"
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={notInterestedReason}
+                onChange={(e) => setNotInterestedReason(e.target.value)}
+                placeholder="Reason for Not Interested..."
+                className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setNotInterestedEnquiry(null)}
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmNotInterested(notInterestedEnquiry, notInterestedReason)}
+                className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black shadow-md transition-all cursor-pointer flex items-center gap-1.5"
+              >
+                <XCircle size={14} />
+                <span>Confirm Not Interested</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ENTRANCE TEST MARKS, RESULT & FEEDBACK */}
+      {testResultEnquiry && (
+        <div className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-5 animate-in zoom-in-95 duration-150 max-h-[92vh] overflow-y-auto custom-scrollbar">
+            <div className="flex items-start justify-between pb-3.5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-300 border border-purple-200 dark:border-purple-800 flex items-center justify-center">
+                  <GraduationCap size={20} />
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-purple-700 dark:text-purple-400 block">
+                    Entrance Test Evaluation
+                  </span>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                    {testResultEnquiry.studentName} <span className="text-slate-400 font-semibold text-xs">· {testResultEnquiry.enquiryNo}</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Class {testResultEnquiry.applyingForClass} · {testResultEnquiry.fatherName || testResultEnquiry.motherName || "Parent"} · {testResultEnquiry.contactNo}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTestResultEnquiry(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Result Outcome Selector */}
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                Entrance Test Result
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {(["Qualified / Passed", "Needs Support", "Not Qualified", "Absent", "Pending"] as EntranceTestResult[]).map(outcome => {
+                  const isActive = testResultOutcome === outcome;
+                  return (
+                    <button
+                      type="button"
+                      key={outcome}
+                      onClick={() => setTestResultOutcome(outcome)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                        isActive
+                          ? outcome === "Qualified / Passed"
+                            ? "bg-emerald-600 text-white border-emerald-600"
+                            : outcome === "Not Qualified" || outcome === "Absent"
+                              ? "bg-rose-600 text-white border-rose-600"
+                              : outcome === "Needs Support"
+                                ? "bg-amber-600 text-white border-amber-600"
+                                : "bg-purple-600 text-white border-purple-600"
+                          : "bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300"
+                      }`}
+                    >
+                      {outcome}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Marks & Test Date */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1.5">
+                  Marks / Score
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={testResultMarks}
+                  onChange={(e) => setTestResultMarks(e.target.value)}
+                  placeholder="e.g. 42/50 or 85% or Grade A"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1.5">
+                  Test Date
+                </label>
+                <input
+                  type="date"
+                  value={testResultDateYmd}
+                  onChange={(e) => setTestResultDateYmd(e.target.value)}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+              </div>
+            </div>
+
+            {/* Feedback & Quick Chips */}
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                Teacher / Evaluator Feedback
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  "Cleared assessment - ready for admission",
+                  "Strong in concepts, good communication",
+                  "Needs bridge support in English / Maths",
+                  "Student absent - reschedule test"
+                ].map(chip => (
+                  <button
+                    type="button"
+                    key={chip}
+                    onClick={() => setTestResultFeedback(chip)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                      testResultFeedback === chip
+                        ? "bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-200 border-purple-400"
+                        : "bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                rows={3}
+                value={testResultFeedback}
+                onChange={(e) => setTestResultFeedback(e.target.value)}
+                placeholder="Write academic assessment feedback, strengths, or next recommendation..."
+                className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500 resize-none"
+              />
+            </div>
+
+            {/* Actions + Direct Next Step */}
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  Or save &amp; move lead directly:
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSaveEntranceTestResult("followup")}
+                    className="px-2.5 py-1.5 bg-orange-50 hover:bg-orange-100 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Follow-up Required
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSaveEntranceTestResult("confirm")}
+                    className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Confirm Admission
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSaveEntranceTestResult("notInterested")}
+                    className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Not Interested
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setTestResultEnquiry(null)}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveEntranceTestResult("keep")}
+                  className="px-5 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+                >
+                  <Check size={14} />
+                  <span>Save Marks &amp; Feedback</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Read-Only Live Management Targets & Campus Admission Count Modal */}
+      {isTargetModalOpen && (
+        <div
+          className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150"
+          onClick={() => setIsTargetModalOpen(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl space-y-5 animate-in zoom-in-95 duration-150 max-h-[92vh] overflow-y-auto custom-scrollbar"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-orange-50 dark:bg-orange-950/50 text-[#C2410C] dark:text-orange-400 border border-orange-200 dark:border-orange-900 flex items-center justify-center shrink-0">
+                  <Target size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white tracking-tight">
+                    {counsellorTargetTracker.yearShort} Admission Count vs Management Targets
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    <span>Synced live from Management Portal</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Campus-wide grade progress</span>
+                    {targetsSyncMeta.updatedAt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Updated {new Date(targetsSyncMeta.updatedAt).toLocaleDateString("en-GB")}
+                          {targetsSyncMeta.updatedBy ? ` by ${targetsSyncMeta.updatedBy}` : ""}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportCounsellorTargetPDF}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileText size={13} />
+                  <span>PDF Report</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportCounsellorTargetCSV}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Download size={13} />
+                  <span>CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsTargetModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                  aria-label="Close"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {/* Academic Year & Category Controls */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+                  Academic Year:
+                </span>
+                {academicYears.map(yr => {
+                  const info = counsellorTargetTracker.yearBreakdown[yr] || { total: 0, confirmed: 0 };
+                  const active = targetModalYear === yr;
+                  return (
+                    <button
+                      key={yr}
+                      type="button"
+                      onClick={() => setTargetModalYear(yr)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 border whitespace-nowrap shrink-0 ${
+                        active
+                          ? "bg-[#C2410C] text-white border-[#C2410C] shadow-xs"
+                          : "bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700"
+                      }`}
+                    >
+                      <span>{yr}</span>
+                      <span className={`text-[10px] font-mono tabular-nums ${active ? "text-orange-100" : "text-slate-400"}`}>
+                        ({info.confirmed}/{info.total})
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setTargetModalYear("ALL")}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer border whitespace-nowrap shrink-0 ${
+                    targetModalYear === "ALL"
+                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 border-slate-900"
+                      : "bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  }`}
+                >
+                  All Years ({counsellorTargetTracker.yearBreakdown.ALL.confirmed}/{counsellorTargetTracker.yearBreakdown.ALL.total})
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 custom-scrollbar text-xs">
+                {[
+                  { key: "ALL", label: "All (18)" },
+                  { key: "Pre-Primary", label: "Pre-Primary" },
+                  { key: "Primary", label: "Primary" },
+                  { key: "Middle", label: "Middle" },
+                  { key: "Secondary", label: "Secondary" },
+                  { key: "Senior Secondary", label: "Sr. Secondary" }
+                ].map(tab => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setTargetModalCategory(tab.key)}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                      targetModalCategory === tab.key
+                        ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 5 Summary KPIs */}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+              <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                  <span>Total Leads ({counsellorTargetTracker.yearShort})</span>
+                  <Users size={15} className="text-sky-600 dark:text-sky-400" />
+                </div>
+                <p className="text-2xl font-black text-sky-600 dark:text-sky-400 mt-1 tabular-nums">
+                  {counsellorTargetTracker.totals.totalLeads.toLocaleString("en-IN")}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {counsellorTargetTracker.totals.leadConversionPct}% converted
+                </p>
+              </div>
+
+              <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                  <span>{counsellorTargetTracker.yearShort} Admission Count</span>
+                  <CheckCircle2 size={15} className="text-emerald-600 dark:text-emerald-400" />
+                </div>
+                <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
+                  {counsellorTargetTracker.totals.totalConfirmed.toLocaleString("en-IN")}
+                </p>
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold mt-0.5">
+                  {counsellorTargetTracker.totals.overallPct}% achieved
+                  {userRole === "Counsellor" ? ` · ${counsellorTargetTracker.totals.totalMyConfirmed} by you` : ""}
+                </p>
+              </div>
+
+              <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                  <span>Target ({counsellorTargetTracker.yearShort})</span>
+                  <Target size={15} className="text-[#C2410C] dark:text-orange-400" />
+                </div>
+                <p className="text-2xl font-black text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {counsellorTargetTracker.totals.totalTarget.toLocaleString("en-IN")}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Management seat target</p>
+              </div>
+
+              <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                  <span>More to Go</span>
+                  <TrendingUp size={15} className="text-amber-600 dark:text-amber-400" />
+                </div>
+                <p className="text-2xl font-black text-amber-600 dark:text-amber-400 mt-1 tabular-nums">
+                  {counsellorTargetTracker.totals.totalMoreToGo.toLocaleString("en-IN")}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Remaining seats needed</p>
+              </div>
+
+              <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                  <span>Admission Cancelled</span>
+                  <XCircle size={15} className="text-rose-600 dark:text-rose-400" />
+                </div>
+                <p className="text-2xl font-black text-rose-600 dark:text-rose-400 mt-1 tabular-nums">
+                  {counsellorTargetTracker.totals.totalCancelled.toLocaleString("en-IN")}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Withdrawn / cancelled</p>
+              </div>
+            </div>
+
+            {/* Grade-Wise Matrix Table */}
+            <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="overflow-auto max-h-[50vh] custom-scrollbar relative">
+                <table className="w-full text-xs border-collapse">
+                  <thead className="sticky top-0 z-20">
+                    <tr className="bg-slate-50 dark:bg-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 shadow-[inset_0_-1px_0_0_rgba(226,232,240,1)] dark:shadow-[inset_0_-1px_0_0_rgba(51,65,85,1)]">
+                      <th className="py-3 px-4 text-left sticky left-0 top-0 z-30 bg-slate-50 dark:bg-slate-800 whitespace-nowrap">Grade</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">{counsellorTargetTracker.yearShort} Total Leads</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">{counsellorTargetTracker.yearShort} Admission Count</th>
+                      {userRole === "Counsellor" && (
+                        <th className="py-3 px-3 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">My Confirmed</th>
+                      )}
+                      <th className="py-3 px-3 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">Target for {counsellorTargetTracker.yearShort}</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">More to go</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">Admission Cancelled</th>
+                      <th className="py-3 px-4 text-left w-44 whitespace-nowrap bg-slate-50 dark:bg-slate-800">Achievement</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {counsellorTargetTracker.rows.map(row => {
+                      const pct = Math.min(100, row.capacityPercent);
+                      const remaining = row.moreToGo;
+                      return (
+                        <tr key={row.id} className="group hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors">
+                          <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-white whitespace-nowrap sticky left-0 z-10 bg-white dark:bg-slate-900 group-hover:bg-slate-50 dark:group-hover:bg-slate-800 border-r border-slate-100 dark:border-slate-800">
+                            {row.name}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums">
+                            {row.totalLeadsCount > 0 ? (
+                              <span className="text-sky-700 dark:text-sky-400 text-sm">
+                                {row.totalLeadsCount}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 dark:text-slate-600">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-extrabold tabular-nums">
+                            {row.admittedCount > 0 ? (
+                              <span className="text-emerald-700 dark:text-emerald-400 text-sm">
+                                {row.admittedCount}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 dark:text-slate-600">—</span>
+                            )}
+                          </td>
+                          {userRole === "Counsellor" && (
+                            <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums">
+                              {row.myConfirmedCount > 0 ? (
+                                <span className="text-[#C2410C] dark:text-orange-400">
+                                  {row.myConfirmedCount}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 dark:text-slate-600">—</span>
+                              )}
+                            </td>
+                          )}
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                            {row.targetSeats}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums">
+                            {remaining > 0 ? (
+                              <span className="text-slate-700 dark:text-slate-200">{remaining}</span>
+                            ) : row.targetSeats === 0 && row.admittedCount === 0 ? (
+                              <span className="text-slate-400">0</span>
+                            ) : remaining === 0 ? (
+                              <span className="text-emerald-600 dark:text-emerald-400 text-[11px] font-bold">
+                                Target Met
+                              </span>
+                            ) : (
+                              <span className="text-emerald-600 dark:text-emerald-400 text-[11px] font-bold">
+                                +{Math.abs(remaining)} Extra
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums">
+                            {row.cancelledCount > 0 ? (
+                              <span className="text-rose-600 dark:text-rose-400 font-extrabold">
+                                {row.cancelledCount}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 dark:text-slate-600">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <div className="flex items-center gap-2">
+                              <div className="flex-1 h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all duration-300 ${
+                                    pct >= 100
+                                      ? "bg-emerald-500"
+                                      : pct >= 50
+                                        ? "bg-[#C2410C]"
+                                        : pct > 0
+                                          ? "bg-amber-500"
+                                          : "bg-slate-200 dark:bg-slate-700"
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span className="w-9 text-right font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                                {row.capacityPercent}%
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot className="sticky bottom-0 z-20">
+                    <tr className="bg-slate-100 dark:bg-slate-800 font-black text-slate-900 dark:text-white shadow-[inset_0_2px_0_0_rgba(203,213,225,1)] dark:shadow-[inset_0_2px_0_0_rgba(51,65,85,1)]">
+                      <td className="py-3 px-4 text-left uppercase tracking-wider text-xs sticky left-0 z-30 bg-slate-100 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700">
+                        Total
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono text-sm text-sky-700 dark:text-sky-400 tabular-nums">
+                        {counsellorTargetTracker.totals.totalLeads}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono text-sm text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        {counsellorTargetTracker.totals.totalConfirmed}
+                      </td>
+                      {userRole === "Counsellor" && (
+                        <td className="py-3 px-3 text-center font-mono text-sm text-[#C2410C] dark:text-orange-400 tabular-nums">
+                          {counsellorTargetTracker.totals.totalMyConfirmed}
+                        </td>
+                      )}
+                      <td className="py-3 px-3 text-center font-mono text-sm tabular-nums">
+                        {counsellorTargetTracker.totals.totalTarget}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono text-sm text-amber-700 dark:text-amber-400 tabular-nums">
+                        {counsellorTargetTracker.totals.totalMoreToGo}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono text-sm text-rose-700 dark:text-rose-400 tabular-nums">
+                        {counsellorTargetTracker.totals.totalCancelled}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2">
+                          <div className="flex-1 h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-emerald-600 rounded-full"
+                              style={{ width: `${Math.min(100, counsellorTargetTracker.totals.overallPct)}%` }}
+                            />
+                          </div>
+                          <span className="w-9 text-right font-mono text-xs tabular-nums">
+                            {counsellorTargetTracker.totals.overallPct}%
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <span>
+                Note: Targets are updated by Management and synced automatically across all Counsellor Desks.
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsTargetModalOpen(false)}
+                className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-slate-200 text-white dark:text-slate-900 rounded-lg text-xs font-bold cursor-pointer"
+              >
+                Close
               </button>
             </div>
           </div>

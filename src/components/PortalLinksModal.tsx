@@ -185,8 +185,8 @@ export default function PortalLinksModal({ isOpen, onClose, theme = "light", isE
   };
 
   const handleOpen = (portal: typeof portals[0]) => {
-    // For test opening, use the live baseUrl path so it opens the actual current app
-    window.open(`${baseUrl}${portal.path}`, "_blank");
+    // For test opening, use the active currentUrl so local/dev preview tests live unpushed changes
+    window.open(`${currentUrl || baseUrl}${portal.path}`, "_blank");
   };
 
   const cleanHost = baseUrl.replace(/^https?:\/\//, "");

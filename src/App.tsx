@@ -783,7 +783,7 @@ export default function App() {
       // 4. Sync authoritative counsellor accounts
       if (Array.isArray(cloudAccounts) && cloudAccounts.length > 0) {
         const mergedAccs = cleanAndNormalizeCounsellorAccounts(mergeWithDefaultCounsellorAccounts(cloudAccounts));
-        setCounsellorAccounts(mergedAccs);
+        setCounsellorAccounts(prev => (JSON.stringify(prev) === JSON.stringify(mergedAccs) ? prev : mergedAccs));
         saveCounsellorAccounts(mergedAccs);
       }
 
@@ -953,7 +953,10 @@ export default function App() {
 
   useEffect(() => {
     const unsubQueue = subscribeBackgroundAudioQueue((snap) => {
-      setBgAudioQueueSnap(snap);
+      setBgAudioQueueSnap(prev => {
+        if (prev && snap && JSON.stringify(prev) === JSON.stringify(snap)) return prev;
+        return snap;
+      });
     });
 
     const unsubComplete = onBackgroundAudioComplete((res) => {
@@ -1349,7 +1352,7 @@ export default function App() {
           const deletedSetForParents = new Set(getDeletedEnquiryIds().map(x => x.toLowerCase()));
           const filteredParents = parentDocs.filter(p => p && !deletedSetForParents.has((p.id || "").trim().toLowerCase()));
           cloudParentsRef.current = filteredParents;
-          setParentSelfEntries(filteredParents);
+          setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(filteredParents) ? prev : filteredParents));
           saveParentSelfEntries(filteredParents);
           if (cloudFormsRef.current !== null) {
             setCounsellingEnquiries((prev) => {
@@ -1360,7 +1363,7 @@ export default function App() {
                 deletedFormsLoadedRef.current && !meta?.fromCache
               );
               saveCounselling(unified);
-              return unified;
+              return JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified;
             });
           }
         }, []),
@@ -1454,7 +1457,7 @@ export default function App() {
                 body: JSON.stringify(unified)
               }).catch(() => {});
             }
-            return unified;
+            return JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified;
           });
 
           if (!meta?.fromCache) {
@@ -1478,7 +1481,7 @@ export default function App() {
           });
           const merged = mergeWithDefaultCounsellorAccounts(items || []);
           const cleaned = cleanAndNormalizeCounsellorAccounts(merged);
-          setCounsellorAccounts(cleaned);
+          setCounsellorAccounts(prev => (JSON.stringify(prev) === JSON.stringify(cleaned) ? prev : cleaned));
           saveCounsellorAccounts(cleaned);
         }, loadCounsellorAccounts()),
 
@@ -1487,7 +1490,10 @@ export default function App() {
             if (deletedDocs && deletedDocs.length > 0) {
               const ids = deletedDocs.map(d => d.id || d.username || "").filter(Boolean);
               recordDeletedCounsellorAccountIds(ids);
-              setCounsellorAccounts(prev => mergeWithDefaultCounsellorAccounts(prev, ids));
+              setCounsellorAccounts(prev => {
+                const next = mergeWithDefaultCounsellorAccounts(prev, ids);
+                return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+              });
             }
           }, []),
 
@@ -2318,8 +2324,8 @@ export default function App() {
       });
 
       if (expiring.length > 0) {
-        setExpiringWarranties(expiring);
-        setShowWarrantyBanner(true);
+        setExpiringWarranties(prev => (JSON.stringify(prev) === JSON.stringify(expiring) ? prev : expiring));
+        setShowWarrantyBanner(prev => (prev ? prev : true));
 
         if (typeof window !== "undefined" && "Notification" in window) {
           if (Notification.permission === "granted") {
@@ -2335,9 +2341,12 @@ export default function App() {
           }
         }
       } else {
-        setExpiringWarranties([]);
-        setShowWarrantyBanner(false);
+        setExpiringWarranties(prev => (prev.length === 0 ? prev : []));
+        setShowWarrantyBanner(prev => (prev ? false : prev));
       }
+    } else {
+      setExpiringWarranties(prev => (prev.length === 0 ? prev : []));
+      setShowWarrantyBanner(prev => (prev ? false : prev));
     }
   }, [allWarranties]);
 
@@ -2673,7 +2682,7 @@ export default function App() {
   if (userRole === "Counsellor") {
     return (
       <React.Suspense fallback={<div className="flex h-screen w-screen items-center justify-center bg-slate-900"><AnimatedLoading size="w-16 h-16" /></div>}>
-        <div className="h-screen w-full overflow-y-auto bg-slate-100 dark:bg-slate-950 custom-scrollbar">
+        <div className="h-screen w-full overflow-y-auto bg-[#FDF5EB] dark:bg-slate-950 custom-scrollbar">
           <PortalErrorBoundary sectionName="Parent Counselling & Admissions Department" onReset={handleSyncRefresh}>
             <CounsellingPortal
               enquiries={counsellingEnquiries}

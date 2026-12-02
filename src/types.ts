@@ -223,18 +223,26 @@ export function getNextTicketId(tickets: Ticket[], history: Ticket[]): string {
 }
 
 export type AdmissionStatus = 
+  | "Open Enquiry"
   | "Interested" 
   | "Application Taken" 
   | "Entrance Test Required" 
   | "Admission Confirmed" 
   | "Follow-up Required" 
-  | "Not Interested";
+  | "Not Interested"
+  | "Admission Cancelled";
+
+export type EntranceTestResult =
+  | "Pending"
+  | "Qualified / Passed"
+  | "Needs Support"
+  | "Not Qualified"
+  | "Absent";
 
 export const ADMISSION_CLASSES = [
-  "Playgroup",
-  "Nursery",
-  "PP1 (LKG)",
-  "PP2 (UKG)",
+  "LY2 (NURSERY)",
+  "LY3 (LKG)",
+  "LY4 (UKG)",
   "Grade 1",
   "Grade 2",
   "Grade 3",
@@ -245,10 +253,11 @@ export const ADMISSION_CLASSES = [
   "Grade 8",
   "Grade 9",
   "Grade 10",
-  "Grade 11 (Science)",
-  "Grade 11 (Commerce)",
-  "Grade 12 (Science)",
-  "Grade 12 (Commerce)"
+  "Grade 11 - MPC",
+  "Grade 11 - BiPC",
+  "Grade 11 - MEC",
+  "Grade 11 - CEC",
+  "Grade 12"
 ] as const;
 
 export type AdmissionClass = (typeof ADMISSION_CLASSES)[number];
@@ -308,6 +317,17 @@ export interface CounsellingEnquiry {
   parentSignatureRecorded: boolean;
   parentSignatureNotes?: string;
   officeRemarks?: string;
+  followUpRemarks?: string;
+  amountPaid?: number;
+  managementVerification?: "verified" | "flagged";
+  managementVerifiedAt?: string;
+  managementVerifiedBy?: string;
+
+  // Entrance Test Assessment (Post-Test Marks & Feedback)
+  entranceTestDate?: string; // "DD-MM-YYYY"
+  entranceTestMarks?: string; // e.g. "42/50" or "85%"
+  entranceTestResult?: EntranceTestResult;
+  entranceTestFeedback?: string;
 
   // Multilingual Parent Communication Profile
   parentSpokenLanguage?: ParentSpokenLanguage;
@@ -411,6 +431,7 @@ export interface CounsellingFollowUpLog {
   mode: "Phone Call" | "WhatsApp" | "In-Person Visit" | "Campus Tour";
   counsellorName: string;
   notes: string;
+  amountPaid?: number;
   sentiment?: "Positive" | "Hesitant" | "Budget Concern" | "Ready to Join";
   nextFollowUpDate?: string;
 }

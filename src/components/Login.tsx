@@ -36,6 +36,7 @@ import { SchoolBranch, COUNSELLORS_LIST, CounsellorProfile, CounsellorAccount, M
 import { signInAsDesktopUser, loginWithEmail, getUserIAMRole, isFirebaseConfigured, isFirestoreQuotaExhausted, fetchCollectionDocs, db } from "../utils/firebase";
 import { loadCounsellorAccounts, saveCounsellorAccounts, mergeWithDefaultCounsellorAccounts, getDeletedCounsellorAccountIds, recordDeletedCounsellorAccountIds, loadITStaffAccounts, saveITStaffAccounts, mergeWithDefaultITStaffAccounts } from "../utils/storage";
 import PortalLinksModal from "./PortalLinksModal";
+import PortalShowcaseCarousel from "./PortalShowcaseCarousel";
 
 interface LoginProps {
   onLogin: (branch: SchoolBranch, email: string, role: string, allowedTabs?: string[] | null) => void;
@@ -190,15 +191,43 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
   const [teacherName, setTeacherName] = useState("");
   
   // Counsellor credentials state (Username & Password created by Admin in Main App)
-  const [counsellorUsername, setCounsellorUsername] = useState<string>("");
+  const [counsellorUsername, setCounsellorUsername] = useState<string>(() => {
+    try {
+      return typeof window !== "undefined" ? (localStorage.getItem("bomis_remember_counsellor_user") || "") : "";
+    } catch {
+      return "";
+    }
+  });
   const [counsellorPassword, setCounsellorPassword] = useState<string>("");
   const [showCounsellorPassword, setShowCounsellorPassword] = useState<boolean>(false);
+  const [rememberCounsellor, setRememberCounsellor] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" ? Boolean(localStorage.getItem("bomis_remember_counsellor_user")) : false;
+    } catch {
+      return false;
+    }
+  });
+  const [showCounsellorForgotHelp, setShowCounsellorForgotHelp] = useState<boolean>(false);
   const [showAccountsHelper, setShowAccountsHelper] = useState<boolean>(false);
 
   // Management / Leadership credentials state
-  const [managementEmail, setManagementEmail] = useState<string>("");
+  const [managementEmail, setManagementEmail] = useState<string>(() => {
+    try {
+      return typeof window !== "undefined" ? (localStorage.getItem("bomis_remember_mgmt_user") || "") : "";
+    } catch {
+      return "";
+    }
+  });
   const [managementPassword, setManagementPassword] = useState<string>("");
   const [showManagementPassword, setShowManagementPassword] = useState<boolean>(false);
+  const [rememberManagement, setRememberManagement] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" ? Boolean(localStorage.getItem("bomis_remember_mgmt_user")) : false;
+    } catch {
+      return false;
+    }
+  });
+  const [showManagementForgotHelp, setShowManagementForgotHelp] = useState<boolean>(false);
   const [showManagementAccountsHelper, setShowManagementAccountsHelper] = useState<boolean>(false);
   
   // IT Person credentials state
@@ -694,6 +723,13 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
       } catch (e) {
         console.warn("Desktop user signin warning:", e);
       }
+      try {
+        if (rememberManagement) {
+          localStorage.setItem("bomis_remember_mgmt_user", mInput);
+        } else {
+          localStorage.removeItem("bomis_remember_mgmt_user");
+        }
+      } catch {}
       onLogin(branch, loginEmail, "Management");
     } catch (err: any) {
       console.error(err);
@@ -945,6 +981,13 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
       } catch (e) {
         console.warn("Desktop user signin warning:", e);
       }
+      try {
+        if (rememberCounsellor) {
+          localStorage.setItem("bomis_remember_counsellor_user", counsellorUsername.trim());
+        } else {
+          localStorage.removeItem("bomis_remember_counsellor_user");
+        }
+      } catch {}
       onLogin(branch, found.email, "Counsellor");
     } catch (err: any) {
       console.error(err);
@@ -1196,6 +1239,429 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
     }
   }, [portalRole]);
 
+  if (portalRole === "counsellor" || portalRole === "management") {
+    const isCounsellorPortal = portalRole === "counsellor";
+    const activeGradient = isCounsellorPortal
+      ? "bg-gradient-to-br from-[#F97316] via-[#FB923C] to-[#EA580C]"
+      : "bg-gradient-to-br from-[#1E1B4B] via-[#312E81] to-[#1E3A8A]";
+    const primaryBtnClass = isCounsellorPortal
+      ? "bg-[#EA580C] hover:bg-[#C2410C] focus-visible:outline-[#EA580C]"
+      : "bg-[#312E81] hover:bg-[#1E1B4B] focus-visible:outline-[#312E81]";
+    const focusRingClass = isCounsellorPortal
+      ? "focus:ring-orange-500 focus:border-orange-500"
+      : "focus:ring-indigo-600 focus:border-indigo-600";
+    const accentLinkClass = isCounsellorPortal
+      ? "text-orange-600 hover:text-orange-700"
+      : "text-indigo-700 hover:text-indigo-800";
+
+    return (
+      <div id="login-screen" className="min-h-screen flex flex-col bg-white text-slate-900 font-sans">
+        {/* Clean White Top Header Bar */}
+        <header className="w-full bg-white border-b border-slate-200/90 px-4 sm:px-8 lg:px-12 py-2.5 flex items-center justify-between gap-6 shrink-0">
+          <div className="flex items-center gap-3 min-w-0 shrink-0 whitespace-nowrap">
+            <img
+              src="/birla_open_minds_logo.png"
+              alt="Birla Open Minds"
+              className="h-9 sm:h-10 w-auto object-contain shrink-0"
+            />
+            <span className="hidden sm:inline-block h-5 w-px bg-slate-200" aria-hidden="true" />
+            <span className="text-sm font-bold text-slate-700 tracking-tight">
+              {isCounsellorPortal ? "Counselling Portal" : "Management Portal"}
+            </span>
+          </div>
+
+          {!isPortalLocked ? (
+            <div className="flex items-center gap-2 sm:gap-3 overflow-x-auto custom-scrollbar py-0.5">
+              <nav className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg" aria-label="Portal switcher">
+                {(
+                  [
+                    { id: "admin", label: "Admin" },
+                    { id: "management", label: "Management" },
+                    { id: "counsellor", label: "Counsellor" },
+                    { id: "teacher", label: "Teacher" },
+                    { id: "student", label: "Parent" }
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setPortalRole(item.id);
+                      setError("");
+                    }}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      portalRole === item.id
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </nav>
+
+              <button
+                type="button"
+                onClick={() => setIsSuperAdminLinksOpen(true)}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="View and copy dedicated staff portal links"
+              >
+                <Share2 size={13} />
+                <span>Staff Links</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-4 min-w-0">
+              <p className="hidden sm:block text-sm font-semibold text-slate-600 whitespace-nowrap truncate">
+                Enter The Smart School Era, Go Digital...
+              </p>
+              {toggleTheme && (
+                <button
+                  type="button"
+                  onClick={toggleTheme}
+                  className="p-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer shrink-0"
+                  title={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
+                >
+                  {theme === "dark" ? <Sun size={15} className="text-amber-500" /> : <Moon size={15} />}
+                </button>
+              )}
+            </div>
+          )}
+        </header>
+
+        {/* Full-Bleed Vibrant Gradient Split Canvas with Subtle Geometric Depth */}
+        <main className={`flex-1 ${activeGradient} relative flex items-center py-5 sm:py-7 px-4 sm:px-8 lg:px-12 overflow-hidden`}>
+          {/* Ambient Curved Lighting & Subtle Depth Layers */}
+          <div className="absolute -top-28 -left-24 w-[420px] h-[420px] rounded-full bg-white/10 blur-3xl pointer-events-none" />
+          <div className="absolute -bottom-32 right-12 w-[460px] h-[460px] rounded-full bg-black/10 blur-3xl pointer-events-none" />
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 1440 720"
+            preserveAspectRatio="none"
+            className="absolute inset-0 w-full h-full pointer-events-none opacity-25"
+          >
+            <path
+              d="M0,560 C340,420 720,660 1440,390 L1440,720 L0,720 Z"
+              fill={isCounsellorPortal ? "#C2410C" : "#0F172A"}
+              opacity="0.35"
+            />
+            <path
+              d="M0,160 C420,40 940,260 1440,90 L1440,0 L0,0 Z"
+              fill="#FFFFFF"
+              opacity="0.08"
+            />
+          </svg>
+
+          <div className="w-full max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-10 items-center relative z-10">
+            {/* Left Showcase Stage (~58% width on desktop) */}
+            <div className="lg:col-span-7 order-2 lg:order-1">
+              <PortalShowcaseCarousel mode={portalRole} />
+            </div>
+
+            {/* Right Elevated White Login Card (~42% width on desktop) */}
+            <div className="lg:col-span-5 order-1 lg:order-2 flex justify-center lg:justify-end">
+              <div className="w-full max-w-[490px] bg-white rounded-2xl shadow-2xl px-7 sm:px-9 py-7 sm:py-8 text-slate-900">
+                {/* Centered School Brand & Login Header */}
+                <div className="mb-6 text-center">
+                  <img
+                    src="/birla_open_minds_logo.png"
+                    alt="Birla Open Minds International School"
+                    className="h-12 sm:h-14 w-auto object-contain mx-auto mb-3"
+                  />
+                  <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
+                    Login
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-500 mt-1">
+                    {isCounsellorPortal
+                      ? "Admissions Counsellor Workspace"
+                      : "Executive Management & Directors Desk"}
+                  </p>
+                </div>
+
+                {/* Error & Instant Recovery Banner */}
+                {error && (
+                  <div className="mb-5 p-3.5 bg-red-50 border border-red-200 rounded-xl space-y-2 text-xs text-red-700 font-medium">
+                    <div className="leading-relaxed">{error}</div>
+
+                    {error.includes("Executive Management") && (
+                      <div className="pt-2 border-t border-red-200 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-red-900">
+                          Switch to Authorized Portal:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPortalRole("management");
+                            setManagementEmail(email.trim());
+                            setError("");
+                          }}
+                          className="px-3 py-1.5 bg-indigo-700 hover:bg-indigo-800 text-white rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Open Management Portal
+                        </button>
+                      </div>
+                    )}
+
+                    {error.includes("Admissions Counsellor") && (
+                      <div className="pt-2 border-t border-red-200 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-red-900">
+                          Switch to Authorized Portal:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPortalRole("counsellor");
+                            setCounsellorUsername(email.trim());
+                            setError("");
+                          }}
+                          className="px-3 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Open Counselling Portal
+                        </button>
+                      </div>
+                    )}
+
+                    {(error.toLowerCase().includes("radhika") ||
+                      counsellorUsername.toLowerCase().includes("radhika") ||
+                      managementEmail.toLowerCase().includes("radhika")) && (
+                      <div className="pt-2 border-t border-red-200 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-red-900">
+                          Recognized Radhika's Account:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleInstantGrantRadhika(isCounsellorPortal ? "Counsellor" : "Management")}
+                          className="px-3 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Sign In as Radhika
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {isCounsellorPortal ? (
+                  <form onSubmit={handleSubmitCounsellor} className="space-y-4">
+                    <div>
+                      <label htmlFor="counsellor-username" className="block text-sm font-medium text-slate-800 mb-1.5">
+                        Username / Email
+                      </label>
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                          <User size={17} />
+                        </div>
+                        <input
+                          id="counsellor-username"
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={counsellorUsername}
+                          onChange={(e) => {
+                            setCounsellorUsername(e.target.value);
+                            if (error) setError("");
+                          }}
+                          placeholder="Username / Email"
+                          className={`w-full pl-10 pr-4 py-3.5 border border-orange-300 rounded-xl text-[15px] bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${focusRingClass} transition-all`}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="counsellor-password" className="block text-sm font-medium text-slate-800 mb-1.5">
+                        Password
+                      </label>
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                          <Lock size={17} />
+                        </div>
+                        <input
+                          id="counsellor-password"
+                          type={showCounsellorPassword ? "text" : "password"}
+                          required
+                          autoComplete="current-password"
+                          value={counsellorPassword}
+                          onChange={(e) => {
+                            setCounsellorPassword(e.target.value);
+                            if (error) setError("");
+                          }}
+                          placeholder="Enter Password"
+                          className={`w-full pl-10 pr-11 py-3.5 border border-orange-300 rounded-xl text-[15px] bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${focusRingClass} transition-all`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCounsellorPassword(!showCounsellorPassword)}
+                          aria-label={showCounsellorPassword ? "Hide password" : "Show password"}
+                          className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                        >
+                          {showCounsellorPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="pt-0.5">
+                      <label className="inline-flex items-center gap-2.5 text-sm font-bold text-slate-900 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rememberCounsellor}
+                          onChange={(e) => setRememberCounsellor(e.target.checked)}
+                          className="w-4 h-4 rounded border-orange-400 accent-orange-600 cursor-pointer"
+                        />
+                        <span>Remember me</span>
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isLoading}
+                      className={`w-full py-3.5 px-4 ${primaryBtnClass} disabled:opacity-50 text-white rounded-xl text-base font-bold transition-colors flex items-center justify-center gap-2 shadow-md cursor-pointer whitespace-nowrap shrink-0`}
+                    >
+                      {isLoading ? "Verifying Access..." : "Login"}
+                    </button>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowCounsellorForgotHelp((v) => !v)}
+                        className={`text-xs sm:text-sm font-semibold ${accentLinkClass} cursor-pointer whitespace-nowrap`}
+                      >
+                        Forgot Password ?
+                      </button>
+                      {onOpenParentKiosk && (
+                        <button
+                          type="button"
+                          onClick={onOpenParentKiosk}
+                          className="text-xs font-bold text-slate-700 hover:text-orange-600 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Smartphone size={14} className="text-orange-600 shrink-0" />
+                          <span>Parent QR Form</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {showCounsellorForgotHelp && (
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+                        Counsellor usernames and passwords are managed centrally by School Super Admin. Please contact your Admin Office to reset or view your password.
+                      </div>
+                    )}
+                  </form>
+                ) : (
+                  <form onSubmit={handleSubmitManagement} className="space-y-4">
+                    <div>
+                      <label htmlFor="management-username" className="block text-sm font-medium text-slate-800 mb-1.5">
+                        Username / Email
+                      </label>
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                          <User size={17} />
+                        </div>
+                        <input
+                          id="management-username"
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={managementEmail}
+                          onChange={(e) => {
+                            setManagementEmail(e.target.value);
+                            if (error) setError("");
+                          }}
+                          placeholder="Username / Email (e.g. director, principal)"
+                          className={`w-full pl-10 pr-4 py-3.5 border border-indigo-300 rounded-xl text-[15px] bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${focusRingClass} transition-all`}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="management-password" className="block text-sm font-medium text-slate-800 mb-1.5">
+                        Password
+                      </label>
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                          <Lock size={17} />
+                        </div>
+                        <input
+                          id="management-password"
+                          type={showManagementPassword ? "text" : "password"}
+                          required
+                          autoComplete="current-password"
+                          value={managementPassword}
+                          onChange={(e) => {
+                            setManagementPassword(e.target.value);
+                            if (error) setError("");
+                          }}
+                          placeholder="Enter Password"
+                          className={`w-full pl-10 pr-11 py-3.5 border border-indigo-300 rounded-xl text-[15px] bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${focusRingClass} transition-all`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowManagementPassword(!showManagementPassword)}
+                          aria-label={showManagementPassword ? "Hide password" : "Show password"}
+                          className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                        >
+                          {showManagementPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="pt-0.5">
+                      <label className="inline-flex items-center gap-2.5 text-sm font-bold text-slate-900 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rememberManagement}
+                          onChange={(e) => setRememberManagement(e.target.checked)}
+                          className="w-4 h-4 rounded border-indigo-400 accent-indigo-700 cursor-pointer"
+                        />
+                        <span>Remember me</span>
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isLoading}
+                      className={`w-full py-3.5 px-4 ${primaryBtnClass} disabled:opacity-50 text-white rounded-xl text-base font-bold transition-colors flex items-center justify-center gap-2 shadow-md cursor-pointer whitespace-nowrap shrink-0`}
+                    >
+                      {isLoading ? "Verifying Credentials..." : "Login"}
+                    </button>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowManagementForgotHelp((v) => !v)}
+                        className={`text-xs sm:text-sm font-semibold ${accentLinkClass} cursor-pointer whitespace-nowrap`}
+                      >
+                        Forgot Password ?
+                      </button>
+                    </div>
+
+                    {showManagementForgotHelp && (
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+                        Executive management credentials are provisioned by School Super Admin. Contact your Super Admin or IT Administration Desk for a reset.
+                      </div>
+                    )}
+                  </form>
+                )}
+
+                <div className="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-400">
+                  <span className="flex items-center gap-1.5 text-slate-500 font-medium">
+                    <ShieldCheck size={14} className="text-emerald-600 shrink-0" />
+                    <span>Authorized Staff Access</span>
+                  </span>
+                  <span>Birla Open Minds</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        {/* Super Admin Staff Portal Links Directory Modal */}
+        <PortalLinksModal
+          isOpen={isSuperAdminLinksOpen}
+          onClose={() => setIsSuperAdminLinksOpen(false)}
+          theme={theme}
+        />
+      </div>
+    );
+  }
+
   return (
     <div id="login-screen" className="min-h-screen bg-[#0F172A] flex items-center justify-center p-3 sm:p-6 font-sans selection:bg-[#2563EB] selection:text-white transition-colors duration-200">
       <div className="w-full max-w-5xl bg-[#FFFFFF] rounded-3xl overflow-hidden shadow-2xl flex flex-col md:flex-row relative border border-blue-900/30 shadow-[0_0_60px_rgba(30,58,138,0.35)]">
@@ -1350,9 +1816,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
                     <span>🔒 Dedicated Department Portal</span>
                   </h3>
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                    {portalRole === "management" ? "Executive Management & Leadership Only" :
-                     portalRole === "counsellor" ? "Parent Admissions & Counselling Only" :
-                     portalRole === "teacher" ? "Classroom Teacher Support Only" :
+                    {portalRole === "teacher" ? "Classroom Teacher Support Only" :
                      portalRole === "student" ? "Parent & Student Tracking Only" : "IT Administrator Access"} • Locked Single Sign-On
                   </p>
                 </div>
@@ -1385,8 +1849,8 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
             </button>
           )}
 
-          {/* CASE 2: Super Admin Master Mode (Only shown on base URL when no portal parameter is present and not on management portal) */}
-          {!isPortalLocked && portalRole !== "management" && (
+          {/* CASE 2: Super Admin Master Mode (Only shown on base URL when no portal parameter is present) */}
+          {!isPortalLocked && (
             <>
               {/* Super Admin Top Hub Header */}
               <div className="mb-4 p-3 bg-blue-50/80 border border-blue-200 rounded-xl flex items-center justify-between gap-2 shadow-xs">
@@ -1507,48 +1971,22 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
             </>
           )}
 
-          {portalRole === "management" ? (
-            <div className="mb-5 p-4 bg-gradient-to-r from-slate-900 via-purple-950 to-indigo-950 text-white rounded-2xl shadow-xl border border-purple-800/40 relative overflow-hidden">
-              <div className="absolute -right-6 -top-6 w-28 h-28 bg-purple-500/15 rounded-full blur-xl pointer-events-none"></div>
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-purple-300 font-bold shrink-0 shadow-inner">
-                  <Award size={20} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-black uppercase tracking-widest text-amber-400">
-                      BIRLA OPEN MINDS
-                    </span>
-                    <span className="text-[9px] font-black px-2.5 py-0.5 rounded-full bg-purple-500/20 border border-purple-400/30 text-purple-200">
-                      BOARD DESK
-                    </span>
-                  </div>
-                  <h3 className="text-sm font-black text-white tracking-wide mt-0.5">
-                    Executive Leadership & Directors Portal
-                  </h3>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="mb-5">
-              <h2 className="text-xl md:text-2xl font-black text-[#0F172A]">
-                {portalRole === "teacher" 
-                  ? "Teacher support access window" 
-                  : portalRole === "student" ? "Parent / Student Portal"
-                  : portalRole === "counsellor" ? "Parent Counselling & Admissions Desk"
-                  : portalRole === "it" ? "IT Person Workspace Portal"
-                  : "Welcome Back Admin"}
-              </h2>
-              <p className="text-xs font-semibold text-[#475569] mt-1">
-                {portalRole === "teacher"
-                  ? "Enter your name and choose branch to report issues."
-                  : portalRole === "student" ? "Track your child's bus and get proximity alerts."
-                  : portalRole === "counsellor" ? "Authorized Staff Login. Enter the username and password created by Admin in the Main App."
-                  : portalRole === "it" ? "Authorized IT Personnel Single Sign-On. Enter your system credentials."
-                  : "Please enter your corporate credentials"}
-              </p>
-            </div>
-          )}
+          <div className="mb-5">
+            <h2 className="text-xl md:text-2xl font-black text-[#0F172A]">
+              {portalRole === "teacher" 
+                ? "Teacher support access window" 
+                : portalRole === "student" ? "Parent / Student Portal"
+                : portalRole === "it" ? "IT Person Workspace Portal"
+                : "Welcome Back Admin"}
+            </h2>
+            <p className="text-xs font-semibold text-[#475569] mt-1">
+              {portalRole === "teacher"
+                ? "Enter your name and choose branch to report issues."
+                : portalRole === "student" ? "Track your child's bus and get proximity alerts."
+                : portalRole === "it" ? "Authorized IT Personnel Single Sign-On. Enter your system credentials."
+                : "Please enter your corporate credentials"}
+            </p>
+          </div>
 
           {error && (
             <div className="mb-4 p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-900/60 rounded-xl space-y-2 text-xs text-red-700 dark:text-red-300 font-medium">
@@ -1605,7 +2043,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
                   </span>
                   <button
                     type="button"
-                    onClick={() => handleInstantGrantRadhika(portalRole === "management" ? "Management" : "Counsellor")}
+                    onClick={() => handleInstantGrantRadhika("Counsellor")}
                     className="px-3 py-1.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white rounded-lg text-xs font-black shadow-md transition-all cursor-pointer active:scale-95"
                   >
                     ⚡ Log In as Radhika Now
@@ -1690,148 +2128,6 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
                   <span>🛡️</span>
                   <span>Encrypted IT Session • Single Sign-On Access</span>
                 </p>
-              </div>
-            </form>
-          ) : portalRole === "management" ? (
-            <form onSubmit={handleSubmitManagement} className="space-y-4 bg-slate-50/90 dark:bg-slate-950/80 p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-md">
-              <div>
-                <label className="block text-[11px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1.5">
-                  <User size={13} className="text-purple-600 dark:text-purple-400" />
-                  <span>Management Username / Director ID</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    value={managementEmail}
-                    onChange={(e) => {
-                      setManagementEmail(e.target.value);
-                      if (error) setError("");
-                    }}
-                    placeholder="Enter Username (e.g. director, principal)"
-                    className="w-full pl-3.5 pr-3 py-2.5 border border-slate-300 dark:border-slate-700/80 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-purple-600 focus:border-purple-600 shadow-2xs transition-all"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1.5">
-                  <Lock size={13} className="text-purple-600 dark:text-purple-400" />
-                  <span>Executive Passcode</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type={showManagementPassword ? "text" : "password"}
-                    required
-                    value={managementPassword}
-                    onChange={(e) => {
-                      setManagementPassword(e.target.value);
-                      if (error) setError("");
-                    }}
-                    placeholder="••••••••••••"
-                    className="w-full pl-3.5 pr-10 py-2.5 border border-slate-300 dark:border-slate-700/80 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-purple-600 focus:border-purple-600 shadow-2xs transition-all"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowManagementPassword(!showManagementPassword)}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    {showManagementPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3 bg-gradient-to-r from-purple-700 via-indigo-700 to-purple-800 hover:from-purple-800 hover:to-indigo-800 disabled:opacity-50 text-white rounded-xl text-xs font-black tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-lg shadow-purple-600/25 cursor-pointer active:scale-[0.98]"
-                >
-                  {isLoading ? (
-                    <>👑 VERIFYING EXECUTIVE CREDENTIALS...</>
-                  ) : (
-                    <>👑 AUTHENTICATE & ENTER BOARD DESK</>
-                  )}
-                </button>
-              </div>
-
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800/80 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-bold">
-                <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                  <ShieldCheck size={12} />
-                  <span>256-Bit Encrypted Session</span>
-                </span>
-                <span className="font-mono text-purple-600 dark:text-purple-400">BOARD DESK SSO</span>
-              </div>
-            </form>
-          ) : portalRole === "counsellor" ? (
-            <form onSubmit={handleSubmitCounsellor} className="space-y-4 bg-slate-50/90 dark:bg-slate-950/80 p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-md">
-              <div>
-                <label className="block text-[11px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1.5">
-                  <User size={13} className="text-orange-600 dark:text-orange-400" />
-                  <span>Counsellor Username / User ID</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    value={counsellorUsername}
-                    onChange={(e) => {
-                      setCounsellorUsername(e.target.value);
-                      if (error) setError("");
-                    }}
-                    placeholder="Enter Counsellor Username"
-                    className="w-full pl-3.5 pr-3 py-2.5 border border-slate-300 dark:border-slate-700/80 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-orange-500 shadow-2xs transition-all"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1.5">
-                  <Lock size={13} className="text-orange-600 dark:text-orange-400" />
-                  <span>Account Password</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type={showCounsellorPassword ? "text" : "password"}
-                    required
-                    value={counsellorPassword}
-                    onChange={(e) => {
-                      setCounsellorPassword(e.target.value);
-                      if (error) setError("");
-                    }}
-                    placeholder="••••••••••••"
-                    className="w-full pl-3.5 pr-10 py-2.5 border border-slate-300 dark:border-slate-700/80 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-orange-500 shadow-2xs transition-all"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCounsellorPassword(!showCounsellorPassword)}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    {showCounsellorPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3 bg-gradient-to-r from-orange-600 via-amber-600 to-orange-700 hover:from-orange-700 hover:to-amber-700 disabled:opacity-50 text-white rounded-xl text-xs font-black tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-lg shadow-orange-500/20 cursor-pointer active:scale-[0.98]"
-                >
-                  {isLoading ? (
-                    <>🎓 VERIFYING COUNSELLOR ACCESS...</>
-                  ) : (
-                    <>🎓 SIGN IN TO COUNSELLOR WORKSPACE</>
-                  )}
-                </button>
-              </div>
-
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800/80 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-bold">
-                <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                  <ShieldCheck size={12} />
-                  <span>Parent Admissions Portal</span>
-                </span>
-                <span className="font-mono text-orange-600 dark:text-orange-400">COUNSELLOR SSO</span>
               </div>
             </form>
           ) : portalRole === "teacher" ? (
