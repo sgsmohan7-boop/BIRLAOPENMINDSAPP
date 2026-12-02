@@ -20,27 +20,27 @@
   "categories": ["education", "productivity", "management", "business"],
   "icons": [
     {
-      "src": "/birla_open_minds_logo.jpg",
+      "src": "/birla_open_minds_logo.png",
       "sizes": "192x192",
-      "type": "image/jpeg",
+      "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/birla_open_minds_logo.jpg",
+      "src": "/birla_open_minds_logo.png",
       "sizes": "192x192",
-      "type": "image/jpeg",
+      "type": "image/png",
       "purpose": "maskable"
     },
     {
-      "src": "/birla_open_minds_logo.jpg",
+      "src": "/birla_open_minds_logo.png",
       "sizes": "512x512",
-      "type": "image/jpeg",
+      "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/birla_open_minds_logo.jpg",
+      "src": "/birla_open_minds_logo.png",
       "sizes": "512x512",
-      "type": "image/jpeg",
+      "type": "image/png",
       "purpose": "maskable"
     }
   ],

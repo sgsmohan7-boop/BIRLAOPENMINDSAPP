@@ -535,7 +535,7 @@ export default function RoomMaster({ rooms, updateRooms, allocations = [] }: Roo
               src="/birla_open_minds_logo.png" 
               alt="Birla Open Minds International School Logo" 
               referrerPolicy="no-referrer"
-              className="w-12 h-12 rounded-xl border border-slate-300 dark:border-slate-700 shadow-md object-contain bg-white shrink-0 block p-1" 
+              className="w-14 h-14 rounded-xl border border-slate-300 dark:border-slate-700 shadow-md object-contain bg-white shrink-0 block p-1" 
             />
             <h1 className="text-2xl font-black tracking-tight text-[#1E293B] dark:text-white font-sans uppercase">
               BIRLA OPEN MINDS INTERNATIONAL SCHOOL

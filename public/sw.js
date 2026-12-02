@@ -1,5 +1,5 @@
 // Birla Open Minds Progressive Web App Service Worker
-const CACHE_NAME = 'bomis-pwa-cache-v5';
+const CACHE_NAME = 'bomis-pwa-cache-v7';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

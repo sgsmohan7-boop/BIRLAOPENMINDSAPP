@@ -358,7 +358,7 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
       {/* Clean Professional School Header - Light Orange & White Corporate */}
       <header className="bg-gradient-to-r from-[#FFF5EB] via-[#FFFBF6] to-[#FFFFFF] text-[#111827] px-4 py-3.5 sm:px-6 sm:py-4 shadow-xs sticky top-0 z-40 border-b border-[#FED7AA]">
         <div className="max-w-xl mx-auto flex items-center gap-3.5">
-          <div className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl bg-white p-1.5 shadow-xs flex items-center justify-center shrink-0 border border-[#FED7AA]">
+          <div className="w-16 h-16 sm:w-18 sm:h-18 rounded-2xl bg-white p-1 shadow-xs flex items-center justify-center shrink-0 border border-[#FED7AA]">
             <img
               src="/birla_open_minds_logo.png"
               alt="Birla Open Minds International School"
@@ -412,7 +412,7 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
                 <img
                   src="/birla_open_minds_logo.png"
                   alt="Birla Open Minds International School"
-                  className="h-14 sm:h-16 w-auto object-contain mx-auto drop-shadow-xs mb-1"
+                  className="h-20 sm:h-24 w-auto object-contain mx-auto drop-shadow-xs mb-1"
                 />
                 <h2 className="text-xl sm:text-2xl font-black text-[#C2410C] tracking-wide uppercase">
                   BIRLA OPEN MINDS

@@ -256,7 +256,7 @@ export default function Sidebar({
               src="/birla_open_minds_logo.png" 
               alt="Birla Open Minds International School Logo" 
               referrerPolicy="no-referrer"
-              className="w-11 h-11 rounded-xl border border-slate-700 shadow-md object-contain bg-white shrink-0 block p-1" 
+              className="w-14 h-14 rounded-xl border border-slate-700 shadow-md object-contain bg-white shrink-0 block p-1" 
             />
           </div>
 

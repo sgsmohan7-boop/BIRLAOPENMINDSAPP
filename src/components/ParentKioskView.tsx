@@ -611,7 +611,7 @@ export default function ParentKioskView({
       <header className="bg-gradient-to-r from-[#FFF5EB] via-[#FFFBF6] to-[#FFFFFF] text-[#111827] p-4 sm:p-5 shadow-xs shrink-0 sticky top-0 z-40 border-b border-[#FED7AA]">
         <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-white p-1.5 shadow-xs flex items-center justify-center shrink-0 border border-[#FED7AA]">
+            <div className="w-16 h-16 rounded-2xl bg-white p-1 shadow-xs flex items-center justify-center shrink-0 border border-[#FED7AA]">
               <img
                 src="/birla_open_minds_logo.png"
                 alt="Birla Open Minds International School"
@@ -709,7 +709,7 @@ export default function ParentKioskView({
                   <img
                     src="/birla_open_minds_logo.png"
                     alt="Birla Open Minds International School"
-                    className="h-14 sm:h-16 w-auto object-contain mx-auto drop-shadow-xs mb-1"
+                    className="h-20 sm:h-24 w-auto object-contain mx-auto drop-shadow-xs mb-1"
                   />
                   <h2 className="text-xl sm:text-2xl font-black text-[#C2410C] tracking-wide uppercase">
                     BIRLA OPEN MINDS

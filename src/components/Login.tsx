@@ -1262,7 +1262,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
             <img
               src="/birla_open_minds_logo.png"
               alt="Birla Open Minds"
-              className="h-9 sm:h-10 w-auto object-contain shrink-0"
+              className="h-12 sm:h-14 w-auto object-contain shrink-0"
             />
             <span className="hidden sm:inline-block h-5 w-px bg-slate-200" aria-hidden="true" />
             <span className="text-sm font-bold text-slate-700 tracking-tight">
@@ -1366,7 +1366,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
                   <img
                     src="/birla_open_minds_logo.png"
                     alt="Birla Open Minds International School"
-                    className="h-12 sm:h-14 w-auto object-contain mx-auto mb-3"
+                    className="h-20 sm:h-24 w-auto object-contain mx-auto mb-3"
                   />
                   <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
                     Login
@@ -1709,7 +1709,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
               <img 
                 src="/birla_open_minds_logo.png" 
                 alt="Birla Open Minds International School Logo" 
-                className="w-full h-auto max-h-20 object-contain drop-shadow-sm"
+                className="w-full h-auto max-h-28 object-contain drop-shadow-sm"
               />
             </div>
           </div>

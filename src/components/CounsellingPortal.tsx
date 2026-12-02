@@ -5178,7 +5178,7 @@ Warm regards,
             <img 
               src="/birla_open_minds_logo.png" 
               alt="Logo" 
-              className="w-11 h-11 rounded-xl border border-[#F4BC86] object-contain bg-white p-1 shadow-xs"
+              className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl border border-[#F4BC86] object-contain bg-white p-1 shadow-xs shrink-0"
             />
             <div>
               <h2 className="text-[11px] sm:text-xs font-black uppercase text-[#7F1D1D] dark:text-orange-400 tracking-wider">
