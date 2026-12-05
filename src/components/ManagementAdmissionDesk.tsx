@@ -52,6 +52,7 @@ interface ManagementAdmissionDeskProps {
 
 export default function ManagementAdmissionDesk({
   enquiries = [],
+  onSaveEnquiry,
   onDeleteEnquiry,
   userEmail
 }: ManagementAdmissionDeskProps) {
@@ -200,6 +201,80 @@ export default function ManagementAdmissionDesk({
   const unmatchedCandidates = useMemo(() => {
     return filteredEnquiries.filter(enq => !GRADE_CONFIGS.some(g => isGradeMatch(enq.applyingForClass, g)));
   }, [filteredEnquiries]);
+
+  const detectStreamFromCandidate = (cand: CounsellingEnquiry): string | null => {
+    const haystack = [
+      cand.studentName,
+      cand.applyingForClass,
+      cand.counsellorObservations,
+      cand.pointsDiscussed,
+      cand.officeRemarks
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+    if (/\bbipc\b/.test(haystack)) return "Grade 11 - BiPC";
+    if (/\bmpc\b/.test(haystack)) return "Grade 11 - MPC";
+    if (/\bmec\b/.test(haystack)) return "Grade 11 - MEC";
+    if (/\bcec\b/.test(haystack)) return "Grade 11 - CEC";
+    return null;
+  };
+
+  const detectedStreamMatches = useMemo(() => {
+    return unmatchedCandidates
+      .map(cand => ({ cand, targetClass: detectStreamFromCandidate(cand) }))
+      .filter((item): item is { cand: CounsellingEnquiry; targetClass: string } => Boolean(item.targetClass));
+  }, [unmatchedCandidates]);
+
+  const [legacyToast, setLegacyToast] = useState<string | null>(null);
+
+  const formatTodayDMY = () => {
+    const now = new Date();
+    const dd = String(now.getDate()).padStart(2, "0");
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const yyyy = now.getFullYear();
+    return `${dd}-${mm}-${yyyy}`;
+  };
+
+  const handleReassignLegacyClass = (cand: CounsellingEnquiry, newClass: string) => {
+    if (!onSaveEnquiry || !newClass) return;
+    const updated: CounsellingEnquiry = {
+      ...cand,
+      applyingForClass: newClass,
+      updatedAt: formatTodayDMY(),
+      updatedAtTimestamp: Date.now()
+    };
+    onSaveEnquiry(updated);
+    const msg = `Moved ${cand.studentName} to ${newClass}.`;
+    setTargetToast(msg);
+    setLegacyToast(msg);
+    setTimeout(() => {
+      setTargetToast(prev => (prev === msg ? null : prev));
+      setLegacyToast(prev => (prev === msg ? null : prev));
+    }, 3500);
+  };
+
+  const handleAutoAssignDetectedStreams = () => {
+    if (!onSaveEnquiry || detectedStreamMatches.length === 0) return;
+    const todayDMY = formatTodayDMY();
+    const baseTs = Date.now();
+    detectedStreamMatches.forEach(({ cand, targetClass }, idx) => {
+      onSaveEnquiry({
+        ...cand,
+        applyingForClass: targetClass,
+        updatedAt: todayDMY,
+        updatedAtTimestamp: baseTs + idx
+      });
+    });
+    const msg = `Moved ${detectedStreamMatches.length} detected Grade 11 lead${detectedStreamMatches.length > 1 ? "s" : ""} into MPC / BiPC / MEC / CEC.`;
+    setTargetToast(msg);
+    setLegacyToast(msg);
+    setTimeout(() => {
+      setTargetToast(prev => (prev === msg ? null : prev));
+      setLegacyToast(prev => (prev === msg ? null : prev));
+    }, 4000);
+  };
 
   const displayedGradeCards = useMemo(() => {
     if (categoryTab === "ALL") return gradeCardsData;
@@ -1327,30 +1402,105 @@ export default function ManagementAdmissionDesk({
       )}
 
       {/* UNMATCHED LEGACY GRADE RECORDS */}
-      {unmatchedCandidates.length > 0 && (
-        <div className="p-4 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 rounded-2xl space-y-2">
-          <div className="flex items-center justify-between text-xs font-bold text-amber-900 dark:text-amber-200">
-            <span>Legacy / Uncategorized Class Enquiries ({unmatchedCandidates.length})</span>
-            <span className="text-[10px] text-amber-700 dark:text-amber-300 font-normal">
-              Earlier Grade 11 (Science/Commerce) or Playgroup entries
-            </span>
+      {(unmatchedCandidates.length > 0 || legacyToast) && (
+        <div className="p-4 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 rounded-2xl space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+            <div>
+              <span>Legacy / Uncategorized Class Enquiries ({unmatchedCandidates.length})</span>
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 font-normal mt-0.5">
+                Assign MPC / BiPC / MEC / CEC or any class below to move these leads into the grade table (all leads stay in My Enquiries & dashboards).
+              </p>
+            </div>
+            {onSaveEnquiry && detectedStreamMatches.length > 0 && (
+              <button
+                type="button"
+                onClick={handleAutoAssignDetectedStreams}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition shadow-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Check size={13} />
+                <span>Auto-Move Detected Streams ({detectedStreamMatches.length})</span>
+              </button>
+            )}
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
-            {unmatchedCandidates.map(cand => (
-              <div key={cand.id} className="p-2.5 bg-white dark:bg-slate-900 rounded-xl border border-amber-200 dark:border-amber-800/80 text-xs space-y-1">
-                <div className="font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2">
-                  <span className="truncate">{cand.studentName}</span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded shrink-0">
-                    {cand.applyingForClass}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
-                  <span>{cand.contactNo}</span>
-                  <span>· {cand.admissionStatus}</span>
-                </p>
-              </div>
-            ))}
-          </div>
+
+          {legacyToast && (
+            <div className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+              <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+              <span>{legacyToast}</span>
+            </div>
+          )}
+
+          {unmatchedCandidates.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {unmatchedCandidates.map(cand => {
+                const suggestedClass = detectStreamFromCandidate(cand);
+                const streamButtons = [
+                  { label: "MPC", value: "Grade 11 - MPC" },
+                  { label: "BiPC", value: "Grade 11 - BiPC" },
+                  { label: "MEC", value: "Grade 11 - MEC" },
+                  { label: "CEC", value: "Grade 11 - CEC" }
+                ];
+                return (
+                  <div key={cand.id} className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-amber-200 dark:border-amber-800/80 text-xs space-y-2 shadow-2xs">
+                    <div className="font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2">
+                      <span className="truncate" title={cand.studentName}>{cand.studentName}</span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded shrink-0">
+                        {cand.applyingForClass}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
+                      <span>{cand.contactNo}</span>
+                      <span>· {cand.admissionStatus}</span>
+                      {cand.counsellorName && <span>· {cand.counsellorName}</span>}
+                    </p>
+
+                    {onSaveEnquiry && (
+                      <div className="pt-1.5 border-t border-amber-100 dark:border-amber-900/40 space-y-1.5">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span className="text-[10px] font-bold text-slate-400 mr-0.5">Move to:</span>
+                          {streamButtons.map(btn => {
+                            const isSuggested = suggestedClass === btn.value;
+                            return (
+                              <button
+                                key={btn.value}
+                                type="button"
+                                onClick={() => handleReassignLegacyClass(cand, btn.value)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold transition cursor-pointer border ${
+                                  isSuggested
+                                    ? "bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-2xs"
+                                    : "bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-indigo-950 border-slate-200 dark:border-slate-700"
+                                }`}
+                                title={`Assign to ${btn.value}`}
+                              >
+                                {isSuggested ? `★ ${btn.label}` : btn.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              handleReassignLegacyClass(cand, e.target.value);
+                            }
+                          }}
+                          className="w-full px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                          aria-label={`Select class for ${cand.studentName}`}
+                        >
+                          <option value="">Or select any other grade...</option>
+                          {GRADE_CONFIGS.map(g => (
+                            <option key={g.id} value={g.name}>
+                              {g.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>

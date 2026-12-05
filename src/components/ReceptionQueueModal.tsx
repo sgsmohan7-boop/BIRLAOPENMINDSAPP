@@ -59,7 +59,6 @@ export default function ReceptionQueueModal({
 }: ReceptionQueueModalProps) {
   const [activeTab, setActiveTab] = useState<"pending" | "claimed">("pending");
   const [searchQuery, setSearchQuery] = useState("");
-  const [claimedFilter, setClaimedFilter] = useState<"today" | "all">("today");
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   if (!isOpen) return null;
@@ -144,8 +143,8 @@ export default function ReceptionQueueModal({
   const myClaimedList = allClaimedList.filter(isClaimedByMe);
   const todayClaimedList = allClaimedList.filter(isEntryToday);
 
-  // Default to today's 24-hr session claims so the desk stays fresh and resets each morning
-  const claimedList = claimedFilter === "today" ? todayClaimedList : allClaimedList;
+  // Focus strictly on today's 24-hr session claims so the desk stays fresh each morning
+  const claimedList = todayClaimedList;
 
   const displayList = (activeTab === "pending" ? pendingList : claimedList).filter(e => {
     if (!searchQuery.trim()) return true;
@@ -267,29 +266,10 @@ export default function ReceptionQueueModal({
           <div className="px-5 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2">
               <span className="text-[11px] font-bold text-slate-400">View Scope:</span>
-              <button
-                type="button"
-                onClick={() => setClaimedFilter("today")}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                  claimedFilter === "today"
-                    ? "bg-emerald-500 text-white font-black shadow-sm"
-                    : "bg-slate-800 text-slate-400 hover:text-white"
-                }`}
-              >
+              <span className="px-3 py-1 rounded-lg text-xs bg-emerald-500 text-white font-black shadow-sm flex items-center gap-1.5">
                 <span>📅 Today&apos;s Claims ({todayClaimedList.length})</span>
                 <span className="text-[10px] bg-black/20 px-1 py-0.2 rounded">Active 24h</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setClaimedFilter("all")}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                  claimedFilter === "all"
-                    ? "bg-emerald-500 text-white font-black shadow-sm"
-                    : "bg-slate-800 text-slate-400 hover:text-white"
-                }`}
-              >
-                <span>📁 All Archive ({allClaimedList.length})</span>
-              </button>
+              </span>
             </div>
 
             <div className="flex items-center gap-2">
@@ -347,26 +327,13 @@ export default function ReceptionQueueModal({
                 <h4 className="text-sm font-bold text-slate-300">
                   {activeTab === "pending"
                     ? "No Parents Waiting in Lounge Right Now"
-                    : claimedFilter === "today"
-                    ? "No Parents Claimed Today (Fresh Daily Slate)"
-                    : "No Claimed Registrations in History"}
+                    : "No Parents Claimed Today (Fresh Daily Slate)"}
                 </h4>
                 <p className="text-xs text-slate-500 max-w-sm mx-auto">
                   {activeTab === "pending"
                     ? "When a parent scans the QR code at the reception desk, their registration will instantly appear here."
-                    : claimedFilter === "today"
-                    ? "The lounge auto-resets each day to keep the desk tidy. All previously claimed forms are safely preserved in the Admission Enquiries table."
-                    : "Registrations claimed by counsellors will be archived here."}
+                    : "The lounge auto-resets each day to keep the desk tidy. All previously claimed forms are safely preserved in the Admission Enquiries table."}
                 </p>
-                {activeTab === "claimed" && claimedFilter === "today" && allClaimedList.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setClaimedFilter("all")}
-                    className="mt-3 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-400 hover:text-emerald-300 rounded-xl text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-1.5"
-                  >
-                    <span>📁 View All-Time Claimed Archive ({allClaimedList.length})</span>
-                  </button>
-                )}
               </div>
             </div>
           ) : (

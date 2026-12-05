@@ -942,12 +942,14 @@ export default function CounsellingPortal({
       return false;
     }
   });
-  const [followUpTab, setFollowUpTab] = useState<"today" | "overdue" | "upcoming" | "all">("today");
+  const [followUpTab, setFollowUpTab] = useState<"today" | "overdue" | "upcoming" | "all" | "entrance">("today");
+  const [entranceSubTab, setEntranceSubTab] = useState<"today" | "overdue" | "all">("today");
   const [followUpSearchQuery, setFollowUpSearchQuery] = useState<string>("");
   const [reschedulingEnquiry, setReschedulingEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [rescheduleCustomDate, setRescheduleCustomDate] = useState<string>("");
   const [rescheduleNote, setRescheduleNote] = useState<string>("");
   const [rescheduleAmountPaid, setRescheduleAmountPaid] = useState<string>("");
+  const [reschedulePreserveEntranceStatus, setReschedulePreserveEntranceStatus] = useState<boolean>(false);
   const [confirmingEnquiry, setConfirmingEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [confirmRemarks, setConfirmRemarks] = useState<string>("");
   const [confirmAmountPaid, setConfirmAmountPaid] = useState<string>("");
@@ -960,9 +962,21 @@ export default function CounsellingPortal({
   const [notepadMode, setNotepadMode] = useState<"Phone Call" | "WhatsApp" | "In-Person Visit">("Phone Call");
   const [testResultEnquiry, setTestResultEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [testResultDateYmd, setTestResultDateYmd] = useState<string>("");
+  const [testResultFollowUpDateYmd, setTestResultFollowUpDateYmd] = useState<string>("");
   const [testResultMarks, setTestResultMarks] = useState<string>("");
   const [testResultOutcome, setTestResultOutcome] = useState<EntranceTestResult>("Qualified / Passed");
   const [testResultFeedback, setTestResultFeedback] = useState<string>("");
+  const [isFollowUpAlertsModalOpen, setIsFollowUpAlertsModalOpen] = useState<boolean>(false);
+  const [isFollowUpBannerDismissed, setIsFollowUpBannerDismissed] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem("counsellor_followup_alert_dismissed_v1") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [browserNotifPermission, setBrowserNotifPermission] = useState<NotificationPermission>(() =>
+    typeof window !== "undefined" && "Notification" in window ? Notification.permission : "default"
+  );
 
   const toggleFollowUpHubCollapsed = () => {
     setIsFollowUpHubCollapsed(prev => {
@@ -4176,7 +4190,7 @@ export default function CounsellingPortal({
     };
   };
 
-  // Follow-up enquiries for the current counsellor's scope
+  // Regular Follow-up enquiries (kept strictly separate from Entrance Test to avoid confusion)
   const followUpEnquiries = useMemo(() => {
     return counsellorScopeEnquiries.filter(e => {
       const hasDate = Boolean(e.followUpDate && e.followUpDate.trim());
@@ -4216,6 +4230,135 @@ export default function CounsellingPortal({
       allFollowUpsWithInfo: allList
     };
   }, [followUpEnquiries]);
+
+  // Entrance Test Follow-Ups broken cleanly into Today, Overdue, and All (no Upcoming tab clutter)
+  const {
+    entranceTestFollowUps,
+    entranceTodayFollowUps,
+    entranceOverdueFollowUps
+  } = useMemo(() => {
+    const allList = counsellorScopeEnquiries
+      .filter(e => e.admissionStatus === "Entrance Test Required")
+      .map(e => {
+        const info = getFollowUpStatusInfo(e.followUpDate);
+        const testDateInfo = getFollowUpStatusInfo(e.entranceTestDate);
+        const hasTestEvaluated = Boolean(
+          (e.entranceTestResult && e.entranceTestResult !== "Pending") ||
+          e.entranceTestMarks?.trim() ||
+          e.entranceTestFeedback?.trim()
+        );
+        const isEntranceToday = Boolean(
+          info?.isToday || (hasTestEvaluated && !info && testDateInfo?.isToday)
+        );
+        const isEntranceOverdue = Boolean(
+          info?.isOverdue || (hasTestEvaluated && !info && (!testDateInfo || testDateInfo.isOverdue))
+        );
+        return {
+          enquiry: e,
+          info,
+          testDateInfo,
+          hasTestEvaluated,
+          isEntranceToday,
+          isEntranceOverdue
+        };
+      });
+
+    // Priority: Overdue (0) -> Today (1) -> Evaluated/Other (2)
+    const getPriority = (item: typeof allList[number]) => {
+      if (item.isEntranceOverdue) return 0;
+      if (item.isEntranceToday) return 1;
+      if (item.hasTestEvaluated) return 2;
+      return 3;
+    };
+
+    allList.sort((a, b) => {
+      const pa = getPriority(a);
+      const pb = getPriority(b);
+      if (pa !== pb) return pa - pb;
+      if (a.info && b.info) return a.info.timestamp - b.info.timestamp;
+      return (b.enquiry.updatedAtTimestamp || 0) - (a.enquiry.updatedAtTimestamp || 0);
+    });
+
+    return {
+      entranceTestFollowUps: allList,
+      entranceTodayFollowUps: allList.filter(item => item.isEntranceToday),
+      entranceOverdueFollowUps: allList.filter(item => item.isEntranceOverdue)
+    };
+  }, [counsellorScopeEnquiries]);
+
+  const totalActionableFollowUpAlerts =
+    todayFollowUps.length +
+    overdueFollowUps.length +
+    entranceTodayFollowUps.length +
+    entranceOverdueFollowUps.length;
+
+  // Send 1 daily browser push notification when permission is granted & calls/entrance-test follow-ups are pending
+  useEffect(() => {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (Notification.permission !== "granted" || totalActionableFollowUpAlerts === 0) return;
+
+    const todayYMD = getTodayYMDStr();
+    const scopeKey = activeCounsellor?.id || userRole || "desk";
+    const storageKey = `counsellor_followup_push_${todayYMD}_${scopeKey}`;
+    try {
+      if (localStorage.getItem(storageKey)) return;
+      localStorage.setItem(storageKey, "sent");
+    } catch {}
+
+    const parts: string[] = [];
+    if (todayFollowUps.length > 0) parts.push(`${todayFollowUps.length} Follow-Up Today`);
+    if (overdueFollowUps.length > 0) parts.push(`${overdueFollowUps.length} Follow-Up Overdue`);
+    if (entranceTodayFollowUps.length > 0) parts.push(`${entranceTodayFollowUps.length} Entrance Test Today`);
+    if (entranceOverdueFollowUps.length > 0) parts.push(`${entranceOverdueFollowUps.length} Entrance Test Overdue`);
+
+    try {
+      const notif = new Notification("Parent Follow-Up & Entrance Test Reminder", {
+        body: parts.join(" · "),
+        icon: "/birla_open_minds_logo.png"
+      });
+      notif.onclick = () => {
+        window.focus();
+        setIsFollowUpHubCollapsed(false);
+        setIsFollowUpAlertsModalOpen(true);
+      };
+    } catch {}
+  }, [
+    totalActionableFollowUpAlerts,
+    todayFollowUps.length,
+    overdueFollowUps.length,
+    entranceTodayFollowUps.length,
+    entranceOverdueFollowUps.length,
+    activeCounsellor?.id,
+    userRole
+  ]);
+
+  const handleEnableBrowserFollowUpAlerts = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setDeleteToast("Browser push alerts are not supported on this device — in-app Bell alerts remain active.");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      setBrowserNotifPermission(permission);
+      if (permission === "granted") {
+        setDeleteToast("🔔 Follow-Up & Entrance Test alerts enabled!");
+        setTimeout(() => setDeleteToast(null), 3500);
+        try {
+          new Notification("BOMIS Follow-Up Alerts Active", {
+            body:
+              totalActionableFollowUpAlerts > 0
+                ? `${todayFollowUps.length + entranceTodayFollowUps.length} Today · ${overdueFollowUps.length + entranceOverdueFollowUps.length} Overdue`
+                : "You will be notified here whenever parent follow-ups or entrance test calls are due.",
+            icon: "/birla_open_minds_logo.png"
+          });
+        } catch {}
+      } else {
+        setDeleteToast("Notifications blocked in browser settings — in-app Bell alerts are still active.");
+        setTimeout(() => setDeleteToast(null), 3500);
+      }
+    } catch {}
+  };
 
   // 1-Click Action Handlers for Scheduled Follow-Ups (with Mandatory 2-Column Verification)
   const handleQuickConfirmAdmission = async (enquiry: CounsellingEnquiry, remarksText: string, paidAmount: number) => {
@@ -4293,6 +4436,7 @@ export default function CounsellingPortal({
   const handleQuickMetricStatusChange = (item: CounsellingEnquiry, nextStatus: AdmissionStatus) => {
     if (nextStatus === "Follow-up Required") {
       setReschedulingEnquiry(item);
+      setReschedulePreserveEntranceStatus(false);
       setRescheduleCustomDate(item.followUpDate ? dmyToYmd(item.followUpDate) : dmyToYmd(getFutureDateDMY(3)));
       setRescheduleNote(item.followUpRemarks || "");
       setRescheduleAmountPaid("");
@@ -4347,6 +4491,7 @@ export default function CounsellingPortal({
   const openEntranceTestModal = (item: CounsellingEnquiry) => {
     setTestResultEnquiry(item);
     setTestResultDateYmd(item.entranceTestDate ? dmyToYmd(item.entranceTestDate) : getTodayYMDStr());
+    setTestResultFollowUpDateYmd(item.followUpDate ? dmyToYmd(item.followUpDate) : "");
     setTestResultMarks(item.entranceTestMarks || "");
     setTestResultOutcome(item.entranceTestResult || "Qualified / Passed");
     setTestResultFeedback(item.entranceTestFeedback || "");
@@ -4364,15 +4509,17 @@ export default function CounsellingPortal({
 
     const todayStr = formatDMYFromDate(new Date());
     const testDateDMY = (testResultDateYmd ? ymdToDmy(testResultDateYmd) : "") || testResultEnquiry.entranceTestDate || todayStr;
+    const scheduledFollowUpDMY = testResultFollowUpDateYmd ? ymdToDmy(testResultFollowUpDateYmd) : "";
     const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-    const summaryLine = `[${testDateDMY} Entrance Test]: Result: ${testResultOutcome}${cleanMarks ? ` | Marks: ${cleanMarks}` : ""}${cleanFeedback ? ` | Feedback: ${cleanFeedback}` : ""}`;
+    const summaryLine = `[${testDateDMY} Entrance Test]: Result: ${testResultOutcome}${cleanMarks ? ` | Marks: ${cleanMarks}` : ""}${cleanFeedback ? ` | Feedback: ${cleanFeedback}` : ""}${scheduledFollowUpDMY ? ` | Follow-up: ${scheduledFollowUpDMY}` : ""}`;
     const testLog: CounsellingFollowUpLog = {
       id: `LOG-${Date.now()}`,
       timestamp: `${todayStr} ${nowTime}`,
       mode: "In-Person Visit",
       counsellorName: activeCounsellor?.name || testResultEnquiry.counsellorName || "Admissions Counsellor",
-      notes: `Entrance Test (${testDateDMY}): ${testResultOutcome}${cleanMarks ? ` • Marks: ${cleanMarks}` : ""}${cleanFeedback ? ` • ${cleanFeedback}` : ""}`
+      notes: `Entrance Test (${testDateDMY}): ${testResultOutcome}${cleanMarks ? ` • Marks: ${cleanMarks}` : ""}${cleanFeedback ? ` • ${cleanFeedback}` : ""}`,
+      ...(scheduledFollowUpDMY ? { nextFollowUpDate: scheduledFollowUpDMY } : {})
     };
 
     const combinedRemark = cleanFeedback
@@ -4386,6 +4533,7 @@ export default function CounsellingPortal({
       entranceTestMarks: cleanMarks,
       entranceTestResult: testResultOutcome,
       entranceTestFeedback: cleanFeedback,
+      followUpDate: scheduledFollowUpDMY || testResultEnquiry.followUpDate || "",
       followUpRemarks: cleanFeedback ? combinedRemark : (testResultEnquiry.followUpRemarks || combinedRemark),
       followUpLogs: [...(testResultEnquiry.followUpLogs || []), testLog],
       counsellorObservations: testResultEnquiry.counsellorObservations
@@ -4403,6 +4551,7 @@ export default function CounsellingPortal({
 
     if (nextAction === "followup") {
       setReschedulingEnquiry(updated);
+      setReschedulePreserveEntranceStatus(false);
       setRescheduleCustomDate(updated.followUpDate ? dmyToYmd(updated.followUpDate) : dmyToYmd(getFutureDateDMY(3)));
       setRescheduleNote(combinedRemark);
       setRescheduleAmountPaid(updated.amountPaid && updated.amountPaid > 0 ? String(updated.amountPaid) : "");
@@ -4420,11 +4569,21 @@ export default function CounsellingPortal({
       return;
     }
 
-    setDeleteToast(`📝 Entrance Test marks & feedback saved for ${updated.studentName} (${updated.enquiryNo})!`);
+    setDeleteToast(
+      scheduledFollowUpDMY
+        ? `📝 Entrance Test marks saved & parent follow-up scheduled for ${scheduledFollowUpDMY}!`
+        : `📝 Entrance Test marks & feedback saved for ${updated.studentName} (${updated.enquiryNo})!`
+    );
     setTimeout(() => setDeleteToast(null), 3500);
   };
 
-  const handleApplyReschedule = async (enquiry: CounsellingEnquiry, newDateDMY: string, note?: string, paidAmount?: number) => {
+  const handleApplyReschedule = async (
+    enquiry: CounsellingEnquiry,
+    newDateDMY: string,
+    note?: string,
+    paidAmount?: number,
+    preserveEntranceStatus?: boolean
+  ) => {
     if (!newDateDMY || !newDateDMY.trim()) {
       setDeleteToast("⚠️ Please select or enter a valid reschedule date!");
       setTimeout(() => setDeleteToast(null), 3500);
@@ -4435,6 +4594,7 @@ export default function CounsellingPortal({
     const todayStr = formatDMYFromDate(new Date());
     const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const amountSuffix = numericAmount ? ` | Amount Paid: ₹${numericAmount.toLocaleString("en-IN")}` : "";
+    const keepEntrance = Boolean(preserveEntranceStatus && enquiry.admissionStatus === "Entrance Test Required");
 
     const rescheduleLog: CounsellingFollowUpLog | null = (cleanNote || numericAmount) ? {
       id: `LOG-${Date.now()}`,
@@ -4448,22 +4608,28 @@ export default function CounsellingPortal({
 
     const updated: CounsellingEnquiry = {
       ...enquiry,
-      admissionStatus: "Follow-up Required",
+      admissionStatus: keepEntrance ? "Entrance Test Required" : "Follow-up Required",
       followUpDate: newDateDMY.trim(),
       ...(cleanNote ? { followUpRemarks: cleanNote } : {}),
       ...(numericAmount ? { amountPaid: numericAmount } : {}),
       ...(rescheduleLog ? { followUpLogs: [...(enquiry.followUpLogs || []), rescheduleLog] } : {}),
       counsellorObservations: enquiry.counsellorObservations
-        ? `${enquiry.counsellorObservations}\n[${todayStr} Follow-up Call]: Rescheduled next call to ${newDateDMY.trim()}${cleanNote ? ` (${cleanNote})` : ""}${amountSuffix}`
-        : `[${todayStr} Follow-up Call]: Rescheduled next call to ${newDateDMY.trim()}${cleanNote ? ` (${cleanNote})` : ""}${amountSuffix}`,
-      updatedAt: todayStr
+        ? `${enquiry.counsellorObservations}\n[${todayStr} ${keepEntrance ? "Entrance Test Follow-up" : "Follow-up Call"}]: Rescheduled next call to ${newDateDMY.trim()}${cleanNote ? ` (${cleanNote})` : ""}${amountSuffix}`
+        : `[${todayStr} ${keepEntrance ? "Entrance Test Follow-up" : "Follow-up Call"}]: Rescheduled next call to ${newDateDMY.trim()}${cleanNote ? ` (${cleanNote})` : ""}${amountSuffix}`,
+      updatedAt: todayStr,
+      updatedAtTimestamp: Date.now()
     };
     onSaveEnquiry(updated);
     setReschedulingEnquiry(null);
     setRescheduleCustomDate("");
     setRescheduleNote("");
     setRescheduleAmountPaid("");
-    setDeleteToast(`📅 Follow-up for ${enquiry.studentName} rescheduled to ${newDateDMY.trim()}!`);
+    setReschedulePreserveEntranceStatus(false);
+    setDeleteToast(
+      keepEntrance
+        ? `📅 Entrance Test follow-up for ${enquiry.studentName} scheduled for ${newDateDMY.trim()}!`
+        : `📅 Follow-up for ${enquiry.studentName} rescheduled to ${newDateDMY.trim()}!`
+    );
     setTimeout(() => setDeleteToast(null), 3500);
   };
 
@@ -4539,6 +4705,7 @@ export default function CounsellingPortal({
 
     if (andReschedule) {
       setReschedulingEnquiry(updated);
+      setReschedulePreserveEntranceStatus(updated.admissionStatus === "Entrance Test Required");
       setRescheduleCustomDate(dmyToYmd(getFutureDateDMY(3)));
       setRescheduleNote(updated.followUpRemarks || "");
       setRescheduleAmountPaid(updated.amountPaid && updated.amountPaid > 0 ? String(updated.amountPaid) : "");
@@ -5522,18 +5689,89 @@ Warm regards,
         </div>
       )}
 
+      {/* LIVE FOLLOW-UP & POST-ENTRANCE TEST REMINDER NOTIFICATION BANNER */}
+      {activeView === "list" && !isFollowUpBannerDismissed && totalActionableFollowUpAlerts > 0 && (
+        <div className="p-3.5 sm:px-4 rounded-2xl bg-gradient-to-r from-[#FFF3E3] via-[#FFF8F0] to-purple-50/70 dark:from-orange-950/50 dark:via-slate-900 dark:to-purple-950/30 border border-[#F4BC86] dark:border-orange-800/70 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <span className="p-2 rounded-xl bg-[#C2410C] text-white shrink-0 shadow-2xs">
+              <Bell size={16} />
+            </span>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-black text-[#1C0D06] dark:text-white">
+                  Follow-Up &amp; Entrance Test Alerts ({totalActionableFollowUpAlerts} Pending)
+                </span>
+                {todayFollowUps.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 text-[#C2410C] dark:text-orange-300 border border-[#F4BC86] dark:border-orange-700 text-[10px] font-black">
+                    {todayFollowUps.length} Follow-Up Today
+                  </span>
+                )}
+                {overdueFollowUps.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#FFF1F2] dark:bg-rose-950 text-[#9F1239] dark:text-rose-300 border border-[#FECDD3] dark:border-rose-700 text-[10px] font-black">
+                    {overdueFollowUps.length} Follow-Up Overdue
+                  </span>
+                )}
+                {entranceTodayFollowUps.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950 text-purple-800 dark:text-purple-200 border border-purple-300 dark:border-purple-700 text-[10px] font-black">
+                    {entranceTodayFollowUps.length} Entrance Test Today
+                  </span>
+                )}
+                {entranceOverdueFollowUps.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#FFF1F2] dark:bg-rose-950 text-purple-900 dark:text-rose-200 border border-purple-300 dark:border-rose-700 text-[10px] font-black">
+                    {entranceOverdueFollowUps.length} Entrance Test Overdue
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] font-semibold text-[#5C2B10] dark:text-slate-300 mt-0.5">
+                Regular Follow-ups and Entrance Test Today / Overdue calls are tracked separately for zero confusion.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            {(entranceTodayFollowUps.length > 0 || entranceOverdueFollowUps.length > 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsFollowUpHubCollapsed(false);
+                  setFollowUpTab("entrance");
+                  setEntranceSubTab(entranceOverdueFollowUps.length > 0 ? "overdue" : "today");
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-extrabold transition-all cursor-pointer shadow-2xs"
+              >
+                Open Entrance Test ({entranceTodayFollowUps.length + entranceOverdueFollowUps.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsFollowUpAlertsModalOpen(true)}
+              className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-[#FFE8CC] text-[#7F1D1D] dark:text-orange-300 border border-[#F4C99D] dark:border-slate-700 text-[11px] font-extrabold transition-all cursor-pointer"
+            >
+              View All Alerts
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsFollowUpBannerDismissed(true);
+                try { sessionStorage.setItem("counsellor_followup_alert_dismissed_v1", "true"); } catch {}
+              }}
+              className="p-1.5 rounded-lg text-[#9A3412] hover:bg-[#FFE8CC] dark:text-slate-400 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              title="Dismiss reminder banner for this session"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* SMART SCHEDULED FOLLOW-UP CALLS NOTIFICATION HUB */}
       {activeView === "list" && (
-        <div className={`rounded-2xl transition-all border shadow-xs overflow-hidden bg-white dark:bg-slate-900 ${
-          todayFollowUps.length > 0 || overdueFollowUps.length > 0
-            ? "border-[#F3C89B] dark:border-slate-800"
-            : "border-[#F3C89B] dark:border-slate-800"
-        }`}>
+        <div className="rounded-2xl transition-all border shadow-xs overflow-hidden bg-white dark:bg-slate-900 border-[#F3C89B] dark:border-slate-800">
           {/* Hub Header Bar */}
           <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#FCEBD9] dark:border-slate-800 bg-gradient-to-r from-[#FFF8F0] to-white dark:from-slate-900 dark:to-slate-900">
             <div className="flex items-center gap-3">
               <span className={`p-2.5 rounded-xl shrink-0 border ${
-                todayFollowUps.length > 0 || overdueFollowUps.length > 0
+                totalActionableFollowUpAlerts > 0
                   ? "bg-[#FFF3E3] dark:bg-orange-950/60 text-[#9A3412] dark:text-orange-400 border-[#F4BC86] dark:border-orange-800"
                   : "bg-[#FFF6EC] dark:bg-slate-800 text-[#9A3412] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
               }`}>
@@ -5547,7 +5785,7 @@ Warm regards,
                   {todayFollowUps.length > 0 && (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#FFF3E3] dark:bg-orange-950 text-[#9A3412] dark:text-orange-300 border border-[#F4BC86] dark:border-orange-800 text-xs font-extrabold">
                       <Phone size={11} />
-                      <span>{todayFollowUps.length} Call(s) Due Today</span>
+                      <span>{todayFollowUps.length} Due Today</span>
                     </span>
                   )}
                   {overdueFollowUps.length > 0 && (
@@ -5556,7 +5794,15 @@ Warm regards,
                       <span>{overdueFollowUps.length} Overdue</span>
                     </span>
                   )}
-                  {todayFollowUps.length === 0 && overdueFollowUps.length === 0 && (
+                  {(entranceTodayFollowUps.length > 0 || entranceOverdueFollowUps.length > 0) && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950 text-purple-800 dark:text-purple-200 border border-purple-300 dark:border-purple-800 text-xs font-extrabold">
+                      <GraduationCap size={11} />
+                      <span>
+                        Entrance Test: {entranceTodayFollowUps.length} Today · {entranceOverdueFollowUps.length} Overdue
+                      </span>
+                    </span>
+                  )}
+                  {totalActionableFollowUpAlerts === 0 && (
                     <span className="px-2.5 py-0.5 rounded-md bg-[#ECFDF5] dark:bg-emerald-950 text-[#065F46] dark:text-emerald-300 text-xs font-extrabold border border-[#6EE7B7] dark:border-emerald-800">
                       All Calls Caught Up ({upcomingFollowUps.length} upcoming scheduled)
                     </span>
@@ -5564,13 +5810,27 @@ Warm regards,
                 </div>
                 <p className="text-xs font-semibold text-[#5C2B10] dark:text-slate-400 mt-0.5">
                   {userRole === "Counsellor" && activeCounsellor
-                    ? `Showing scheduled follow-up dates assigned to ${activeCounsellor.name} (${activeCounsellor.id}).`
-                    : `Admissions Desk Department Follow-ups (${counsellorScopeEnquiries.length} total active records).`}
+                    ? `Showing scheduled follow-up & entrance test follow-up dates assigned to ${activeCounsellor.name} (${activeCounsellor.id}).`
+                    : `Admissions Desk Department Follow-ups & Entrance Test Follow-ups (${counsellorScopeEnquiries.length} total active records).`}
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setIsFollowUpAlertsModalOpen(true)}
+                className={`relative px-3 py-1.5 rounded-xl text-xs font-extrabold border transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs ${
+                  totalActionableFollowUpAlerts > 0
+                    ? "bg-[#FFF1F2] hover:bg-[#FFE4E6] dark:bg-rose-950/60 text-[#9F1239] dark:text-rose-200 border-[#FECDD3] dark:border-rose-800"
+                    : "bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 text-[#2B1004] dark:text-slate-300 border-[#F4C99D] dark:border-slate-700"
+                }`}
+                title="Open Follow-Up & Post-Entrance Test Alerts Center"
+              >
+                <Bell size={14} className={totalActionableFollowUpAlerts > 0 ? "text-[#BE123C] dark:text-rose-300" : "text-[#9A3412]"} />
+                <span>Alerts ({totalActionableFollowUpAlerts})</span>
+              </button>
+
               <button
                 type="button"
                 onClick={toggleFollowUpHubCollapsed}
@@ -5579,7 +5839,7 @@ Warm regards,
                 {isFollowUpHubCollapsed ? (
                   <>
                     <ChevronDown size={14} className="text-[#9A3412]" />
-                    <span>Expand Calls ({todayFollowUps.length + overdueFollowUps.length})</span>
+                    <span>Expand Calls ({totalActionableFollowUpAlerts})</span>
                   </>
                 ) : (
                   <>
@@ -5641,6 +5901,18 @@ Warm regards,
                   >
                     All Follow-ups ({allFollowUpsWithInfo.length})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setFollowUpTab("entrance")}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                      followUpTab === "entrance"
+                        ? "bg-purple-600 dark:bg-purple-700 text-white border-purple-700 dark:border-purple-600 shadow-2xs"
+                        : "bg-purple-50 dark:bg-purple-950/40 text-purple-800 dark:text-purple-200 border-purple-200 dark:border-purple-800 hover:bg-purple-100"
+                    }`}
+                  >
+                    <GraduationCap size={13} />
+                    <span>Entrance Test Follow-ups ({entranceTestFollowUps.length})</span>
+                  </button>
                 </div>
 
                 <div className="relative sm:w-64">
@@ -5655,12 +5927,67 @@ Warm regards,
                 </div>
               </div>
 
+              {/* Entrance Test Sub-Tabs: Today / Overdue / All (No Upcoming) */}
+              {followUpTab === "entrance" && (
+                <div className="flex items-center gap-2 flex-wrap px-3 py-2 rounded-xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200/80 dark:border-purple-800/60">
+                  <span className="text-[11px] font-black text-purple-900 dark:text-purple-200 uppercase tracking-wide mr-1 flex items-center gap-1">
+                    <GraduationCap size={12} />
+                    <span>Entrance Test:</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEntranceSubTab("today")}
+                    className={`px-3 py-1 rounded-lg text-xs font-extrabold transition-all cursor-pointer border ${
+                      entranceSubTab === "today"
+                        ? "bg-purple-600 text-white border-purple-600 shadow-2xs"
+                        : "bg-white dark:bg-slate-900 text-purple-800 dark:text-purple-200 border-purple-200 dark:border-purple-800 hover:bg-purple-100"
+                    }`}
+                  >
+                    Today ({entranceTodayFollowUps.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEntranceSubTab("overdue")}
+                    className={`px-3 py-1 rounded-lg text-xs font-extrabold transition-all cursor-pointer border ${
+                      entranceSubTab === "overdue"
+                        ? "bg-[#BE123C] text-white border-[#BE123C] shadow-2xs"
+                        : "bg-white dark:bg-slate-900 text-[#9F1239] dark:text-rose-300 border-[#FECDD3] dark:border-rose-800 hover:bg-[#FFF1F2]"
+                    }`}
+                  >
+                    Overdue ({entranceOverdueFollowUps.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEntranceSubTab("all")}
+                    className={`px-3 py-1 rounded-lg text-xs font-extrabold transition-all cursor-pointer border ${
+                      entranceSubTab === "all"
+                        ? "bg-slate-800 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-800"
+                        : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    All Entrance Tests ({entranceTestFollowUps.length})
+                  </button>
+                </div>
+              )}
+
               {/* Display Follow-up Cards */}
               {(() => {
-                let list = 
+                type FollowUpCardEntry = {
+                  enquiry: CounsellingEnquiry;
+                  info: ReturnType<typeof getFollowUpStatusInfo>;
+                  hasTestEvaluated?: boolean;
+                  isEntranceToday?: boolean;
+                  isEntranceOverdue?: boolean;
+                };
+                let list: FollowUpCardEntry[] =
                   followUpTab === "today" ? todayFollowUps :
                   followUpTab === "overdue" ? overdueFollowUps :
                   followUpTab === "upcoming" ? upcomingFollowUps :
+                  followUpTab === "entrance" ? (
+                    entranceSubTab === "today" ? entranceTodayFollowUps :
+                    entranceSubTab === "overdue" ? entranceOverdueFollowUps :
+                    entranceTestFollowUps
+                  ) :
                   allFollowUpsWithInfo;
 
                 if (followUpSearchQuery.trim()) {
@@ -5674,7 +6001,8 @@ Warm regards,
                       e.contactNo?.includes(q) ||
                       e.whatsappNo?.includes(q) ||
                       e.enquiryNo?.toLowerCase().includes(q) ||
-                      e.applyingForClass?.toLowerCase().includes(q)
+                      e.applyingForClass?.toLowerCase().includes(q) ||
+                      e.entranceTestResult?.toLowerCase().includes(q)
                     );
                   });
                 }
@@ -5684,10 +6012,16 @@ Warm regards,
                     <div className="p-8 text-center bg-white/60 dark:bg-slate-800/40 rounded-xl border border-dashed border-slate-300 dark:border-slate-700">
                       <Clock size={32} className="mx-auto text-slate-400 mb-2 opacity-50" />
                       <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                        {followUpTab === "today" 
-                          ? "No calls scheduled for today! All parent follow-ups are up to date." 
-                          : followUpTab === "overdue" 
+                        {followUpTab === "today"
+                          ? "No calls scheduled for today! All parent follow-ups are up to date."
+                          : followUpTab === "overdue"
                           ? "No overdue calls! Great job maintaining fast parent response times."
+                          : followUpTab === "entrance" && entranceSubTab === "today"
+                          ? "No Entrance Test calls due today!"
+                          : followUpTab === "entrance" && entranceSubTab === "overdue"
+                          ? "No overdue Entrance Test follow-ups! All caught up."
+                          : followUpTab === "entrance"
+                          ? "No Entrance Test students waiting for follow-up."
                           : "No records found matching this filter."}
                       </p>
                       {followUpTab === "today" && upcomingFollowUps.length > 0 && (
@@ -5699,40 +6033,85 @@ Warm regards,
                           View {upcomingFollowUps.length} upcoming scheduled call(s) →
                         </button>
                       )}
+                      {followUpTab === "entrance" && entranceSubTab === "today" && entranceOverdueFollowUps.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setEntranceSubTab("overdue")}
+                          className="mt-2 text-xs font-extrabold text-[#BE123C] hover:underline cursor-pointer"
+                        >
+                          View {entranceOverdueFollowUps.length} overdue Entrance Test follow-up(s) →
+                        </button>
+                      )}
                     </div>
                   );
                 }
 
                 return (
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 max-h-[500px] overflow-y-auto pr-1">
-                    {list.map(({ enquiry, info }) => {
+                    {list.map(({ enquiry, info, hasTestEvaluated, isEntranceToday, isEntranceOverdue }) => {
                       const cleanPhone = (enquiry.contactNo || "").replace(/\D/g, "");
+                      const isEntranceTest = enquiry.admissionStatus === "Entrance Test Required";
+                      const testDone =
+                        hasTestEvaluated ??
+                        Boolean(
+                          (enquiry.entranceTestResult && enquiry.entranceTestResult !== "Pending") ||
+                          enquiry.entranceTestMarks?.trim() ||
+                          enquiry.entranceTestFeedback?.trim()
+                        );
                       return (
                         <div
-                          key={`followup-${enquiry.id}-${info.dmy}`}
+                          key={`followup-${enquiry.id}-${info?.dmy || "nodate"}`}
                           className={`p-4 rounded-xl border transition-all shadow-2xs hover:shadow-sm flex flex-col justify-between gap-3 ${
-                            info.isToday
+                            info?.isToday || isEntranceToday
                               ? "bg-white dark:bg-slate-900 border-[#FDBA74] dark:border-orange-500 border-l-4 border-l-[#EA580C]"
-                              : info.isOverdue
+                              : info?.isOverdue || isEntranceOverdue
                               ? "bg-[#FFF1F2]/40 dark:bg-rose-950/20 border-[#FECDD3] dark:border-red-900/60 border-l-4 border-l-[#BE123C]"
+                              : isEntranceTest && testDone
+                              ? "bg-purple-50/40 dark:bg-purple-950/20 border-purple-200 dark:border-purple-800 border-l-4 border-l-purple-600"
                               : "bg-white dark:bg-slate-900 border-[#E2E8F0] dark:border-slate-800"
                           }`}
                         >
                           <div>
                             {/* Card Top: Status & Date Badges */}
                             <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
-                              <div className="flex items-center gap-1.5">
-                                {info.isToday ? (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {info?.isToday ? (
                                   <span className="px-2.5 py-0.5 rounded-md bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA] text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1">
                                     DUE TODAY
                                   </span>
-                                ) : info.isOverdue ? (
+                                ) : info?.isOverdue ? (
                                   <span className="px-2.5 py-0.5 rounded-md bg-[#FFF1F2] text-[#BE123C] border border-[#FECDD3] text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1">
                                     OVERDUE BY {Math.abs(info.diffDays)} DAY{Math.abs(info.diffDays) !== 1 ? "S" : ""}
                                   </span>
-                                ) : (
+                                ) : isEntranceToday ? (
+                                  <span className="px-2.5 py-0.5 rounded-md bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA] text-[10px] font-extrabold uppercase tracking-wider">
+                                    TODAY · TEST DONE
+                                  </span>
+                                ) : isEntranceOverdue ? (
+                                  <span className="px-2.5 py-0.5 rounded-md bg-[#FFF1F2] text-[#BE123C] border border-[#FECDD3] text-[10px] font-extrabold uppercase tracking-wider">
+                                    OVERDUE · CALL NEEDED
+                                  </span>
+                                ) : info ? (
                                   <span className="px-2.5 py-0.5 rounded-md bg-[#EFF6FF] dark:bg-blue-950 text-[#1D4ED8] dark:text-blue-300 text-[10px] font-bold border border-[#BFDBFE] dark:border-blue-800">
-                                    Due in {info.diffDays} day{info.diffDays !== 1 ? "s" : ""} ({info.dmy})
+                                    Scheduled: {info.dmy}
+                                  </span>
+                                ) : testDone ? (
+                                  <span className="px-2.5 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950 text-purple-800 dark:text-purple-200 border border-purple-300 dark:border-purple-700 text-[10px] font-extrabold uppercase tracking-wider">
+                                    TEST DONE · SCHEDULE CALL
+                                  </span>
+                                ) : (
+                                  <span className="px-2.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[10px] font-bold uppercase tracking-wider">
+                                    TEST PENDING
+                                  </span>
+                                )}
+
+                                {isEntranceTest && (
+                                  <span className="px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950/70 text-purple-800 dark:text-purple-200 border border-purple-300 dark:border-purple-700 text-[10px] font-black flex items-center gap-1">
+                                    <GraduationCap size={10} />
+                                    <span>
+                                      Entrance Test{enquiry.entranceTestResult && enquiry.entranceTestResult !== "Pending" ? ` · ${enquiry.entranceTestResult}` : ""}
+                                      {enquiry.entranceTestMarks ? ` (${enquiry.entranceTestMarks})` : ""}
+                                    </span>
                                   </span>
                                 )}
 
@@ -5743,7 +6122,15 @@ Warm regards,
 
                               <span className="text-[11px] font-bold text-[#64748B] dark:text-slate-400 flex items-center gap-1">
                                 <Calendar size={12} className="text-slate-400" />
-                                <span>Target: <strong className="text-[#0F172A] dark:text-white">{info.dmy}</strong></span>
+                                <span>
+                                  {info ? (
+                                    <>Target: <strong className="text-[#0F172A] dark:text-white">{info.dmy}</strong></>
+                                  ) : enquiry.entranceTestDate ? (
+                                    <>Test: <strong className="text-[#0F172A] dark:text-white">{enquiry.entranceTestDate}</strong></>
+                                  ) : (
+                                    <>No call date yet</>
+                                  )}
+                                </span>
                               </span>
                             </div>
 
@@ -5876,21 +6263,36 @@ Warm regards,
                               </button>
                             </div>
 
-                            <div className="flex items-center gap-1.5">
-                              {/* Quick Reschedule */}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {isEntranceTest && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEntranceTestModal(enquiry)}
+                                  className="px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/50 dark:hover:bg-purple-900/60 text-purple-800 dark:text-purple-200 border border-purple-300 dark:border-purple-700 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1 cursor-pointer"
+                                  title="Update Entrance Test Marks, Result, Feedback & Next Call Date"
+                                >
+                                  <GraduationCap size={13} />
+                                  <span>{testDone ? "Edit Marks" : "Marks / Test"}</span>
+                                </button>
+                              )}
+
+                              {/* Quick Reschedule / Schedule Call */}
                               <button
                                 type="button"
                                 onClick={() => {
                                   setReschedulingEnquiry(enquiry);
-                                  setRescheduleCustomDate(dmyToYmd(getFutureDateDMY(3)));
+                                  setReschedulePreserveEntranceStatus(enquiry.admissionStatus === "Entrance Test Required");
+                                  setRescheduleCustomDate(
+                                    enquiry.followUpDate ? dmyToYmd(enquiry.followUpDate) : dmyToYmd(getFutureDateDMY(1))
+                                  );
                                   setRescheduleNote(enquiry.followUpRemarks || "");
                                   setRescheduleAmountPaid(enquiry.amountPaid && enquiry.amountPaid > 0 ? String(enquiry.amountPaid) : "");
                                 }}
                                 className="px-2.5 py-1.5 bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
-                                title="Update Remarks, Amount Paid & Reschedule follow-up date"
+                                title="Update Remarks, Amount Paid & Schedule/Reschedule follow-up date"
                               >
                                 <Clock size={13} className="text-[#9A3412]" />
-                                <span>Reschedule</span>
+                                <span>{info ? "Reschedule" : "Schedule Call"}</span>
                               </button>
 
                               {/* Not Interested */}
@@ -6026,7 +6428,7 @@ Warm regards,
                 type="button"
                 onClick={() => setIsReceptionQueueModalOpen(true)}
                 className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 border bg-[#FFF6EC] hover:bg-[#FFE8CC] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2B1004] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
-                title={`View reception queue history (Today's claims: ${todayClaimedParentEntries.length}, All archive: ${claimedParentEntries.length})`}
+                title={`View reception queue & today's claimed tokens (${todayClaimedParentEntries.length})`}
               >
                 <Users size={13} className="text-[#9A3412] dark:text-orange-400" />
                 <span>Today's Claims ({todayClaimedParentEntries.length})</span>
@@ -12409,6 +12811,40 @@ Warm regards,
               </div>
             </div>
 
+            {/* Preserve vs Switch Status when Rescheduling an Entrance Test Student */}
+            {reschedulingEnquiry.admissionStatus === "Entrance Test Required" && (
+              <div className="p-3 rounded-2xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/60 space-y-2">
+                <span className="text-[11px] font-black text-purple-900 dark:text-purple-200 flex items-center gap-1.5">
+                  <GraduationCap size={13} />
+                  <span>Entrance Test Lead — Choose Status After Saving Date:</span>
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setReschedulePreserveEntranceStatus(true)}
+                    className={`px-3 py-2 rounded-xl text-[11px] font-bold border text-left transition-all cursor-pointer ${
+                      reschedulePreserveEntranceStatus
+                        ? "bg-purple-600 text-white border-purple-600 shadow-2xs"
+                        : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-purple-200 dark:border-purple-800"
+                    }`}
+                  >
+                    Keep in Entrance Test + Schedule Call
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReschedulePreserveEntranceStatus(false)}
+                    className={`px-3 py-2 rounded-xl text-[11px] font-bold border text-left transition-all cursor-pointer ${
+                      !reschedulePreserveEntranceStatus
+                        ? "bg-orange-600 text-white border-orange-600 shadow-2xs"
+                        : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-purple-200 dark:border-purple-800"
+                    }`}
+                  >
+                    Move to Follow-up Required
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Actions */}
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
               <button
@@ -12416,6 +12852,7 @@ Warm regards,
                 onClick={() => {
                   setReschedulingEnquiry(null);
                   setRescheduleAmountPaid("");
+                  setReschedulePreserveEntranceStatus(false);
                 }}
                 className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
               >
@@ -12429,7 +12866,8 @@ Warm regards,
                     reschedulingEnquiry,
                     targetDMY,
                     rescheduleNote,
-                    rescheduleAmountPaid ? Number(rescheduleAmountPaid) : undefined
+                    rescheduleAmountPaid ? Number(rescheduleAmountPaid) : undefined,
+                    reschedulePreserveEntranceStatus
                   );
                 }}
                 className="px-5 py-2.5 bg-gradient-to-r from-[#C2410C] to-[#9A3412] hover:from-[#9A3412] hover:to-[#7C2D12] text-white rounded-xl text-xs font-black shadow-md transition-all cursor-pointer flex items-center gap-1.5"
@@ -12980,6 +13418,59 @@ Warm regards,
               />
             </div>
 
+            {/* Optional Post-Test Follow-Up Call Date (keeps status in Entrance Test & shows in Due Today / Overdue / Upcoming) */}
+            <div className="p-3 rounded-xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/70 space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="text-xs font-bold text-purple-950 dark:text-purple-100 flex items-center gap-1.5">
+                  <Calendar size={13} className="text-purple-600 dark:text-purple-300" />
+                  <span>Schedule Parent Follow-Up Call Date (Optional)</span>
+                </label>
+                {testResultFollowUpDateYmd && (
+                  <button
+                    type="button"
+                    onClick={() => setTestResultFollowUpDateYmd("")}
+                    className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                  >
+                    Clear Date
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-purple-800/80 dark:text-purple-300/80">
+                Setting a call date here shows this student in <strong>Due Today / Overdue / Upcoming</strong> and <strong>Entrance Test Follow-ups</strong> while keeping their Entrance Test status intact.
+              </p>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[
+                  { label: "Today", days: 0 },
+                  { label: "Tomorrow", days: 1 },
+                  { label: "+2 Days", days: 2 },
+                  { label: "+3 Days", days: 3 }
+                ].map(p => {
+                  const targetYmd = dmyToYmd(getFutureDateDMY(p.days));
+                  const active = testResultFollowUpDateYmd === targetYmd;
+                  return (
+                    <button
+                      type="button"
+                      key={p.label}
+                      onClick={() => setTestResultFollowUpDateYmd(targetYmd)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        active
+                          ? "bg-purple-600 text-white border-purple-600"
+                          : "bg-white dark:bg-slate-800 text-purple-800 dark:text-purple-200 border-purple-200 dark:border-purple-700 hover:bg-purple-100"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+                <input
+                  type="date"
+                  value={testResultFollowUpDateYmd}
+                  onChange={(e) => setTestResultFollowUpDateYmd(e.target.value)}
+                  className="ml-auto px-2.5 py-1 bg-white dark:bg-slate-800 border border-purple-300 dark:border-purple-700 rounded-lg text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+              </div>
+            </div>
+
             {/* Actions + Direct Next Step */}
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -13029,6 +13520,281 @@ Warm regards,
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: FOLLOW-UP & POST-ENTRANCE TEST ALERTS CENTER */}
+      {isFollowUpAlertsModalOpen && (
+        <div
+          className="fixed inset-0 z-[106] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setIsFollowUpAlertsModalOpen(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border-2 border-[#F3C89B] dark:border-slate-700 rounded-3xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto custom-scrollbar"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#FCEBD9] dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-[#FFF3E3] dark:bg-orange-950 text-[#C2410C] dark:text-orange-300 border border-[#F4BC86] dark:border-orange-800 flex items-center justify-center shrink-0">
+                  <Bell size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-[#1C0D06] dark:text-white">
+                    Follow-Up &amp; Entrance Test Notifications
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {totalActionableFollowUpAlerts > 0
+                      ? `${overdueFollowUps.length} Follow-Up Overdue · ${todayFollowUps.length} Follow-Up Today · ${entranceOverdueFollowUps.length} Entrance Test Overdue · ${entranceTodayFollowUps.length} Entrance Test Today`
+                      : "All follow-up calls and entrance test callbacks are caught up!"}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {typeof window !== "undefined" && "Notification" in window && browserNotifPermission !== "granted" && (
+                  <button
+                    type="button"
+                    onClick={handleEnableBrowserFollowUpAlerts}
+                    className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    Enable Push Alerts
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsFollowUpAlertsModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {totalActionableFollowUpAlerts === 0 ? (
+              <div className="p-6 text-center rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-800 dark:text-emerald-200">
+                No urgent calls overdue or due today across Follow-ups or Entrance Tests right now.
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {overdueFollowUps.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-black text-[#9F1239] dark:text-rose-300 uppercase tracking-wide">
+                        Follow-Up Overdue ({overdueFollowUps.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFollowUpHubCollapsed(false);
+                          setFollowUpTab("overdue");
+                          setIsFollowUpAlertsModalOpen(false);
+                        }}
+                        className="text-[11px] font-extrabold text-[#9F1239] hover:underline cursor-pointer"
+                      >
+                        Open Overdue Tab →
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {overdueFollowUps.slice(0, 6).map(({ enquiry, info }) => (
+                        <div key={`alert-od-${enquiry.id}`} className="p-2.5 rounded-xl bg-[#FFF1F2]/70 dark:bg-rose-950/30 border border-[#FECDD3] dark:border-rose-800/60 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-black text-slate-900 dark:text-white truncate">{enquiry.studentName}</p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                              Due {info.dmy} ({Math.abs(info.diffDays)}d overdue) · 📞 {enquiry.contactNo}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={`tel:${(enquiry.contactNo || "").replace(/\D/g, "")}`}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                            >
+                              Call
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsFollowUpAlertsModalOpen(false);
+                                openFollowUpNotepad(enquiry);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                            >
+                              Notepad
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {todayFollowUps.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-black text-[#C2410C] dark:text-orange-300 uppercase tracking-wide">
+                        Follow-Up Due Today ({todayFollowUps.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFollowUpHubCollapsed(false);
+                          setFollowUpTab("today");
+                          setIsFollowUpAlertsModalOpen(false);
+                        }}
+                        className="text-[11px] font-extrabold text-[#C2410C] hover:underline cursor-pointer"
+                      >
+                        Open Due Today Tab →
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {todayFollowUps.slice(0, 6).map(({ enquiry }) => (
+                        <div key={`alert-td-${enquiry.id}`} className="p-2.5 rounded-xl bg-[#FFF8F0] dark:bg-orange-950/30 border border-[#F3C89B] dark:border-orange-800/60 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-black text-slate-900 dark:text-white truncate">{enquiry.studentName}</p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                              Class {enquiry.applyingForClass} · 📞 {enquiry.contactNo}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={`tel:${(enquiry.contactNo || "").replace(/\D/g, "")}`}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                            >
+                              Call
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsFollowUpAlertsModalOpen(false);
+                                openFollowUpNotepad(enquiry);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                            >
+                              Notepad
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {entranceOverdueFollowUps.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-black text-purple-900 dark:text-purple-200 uppercase tracking-wide">
+                        Entrance Test · Overdue ({entranceOverdueFollowUps.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFollowUpHubCollapsed(false);
+                          setFollowUpTab("entrance");
+                          setEntranceSubTab("overdue");
+                          setIsFollowUpAlertsModalOpen(false);
+                        }}
+                        className="text-[11px] font-extrabold text-purple-700 hover:underline cursor-pointer"
+                      >
+                        Open Entrance Test Overdue →
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {entranceOverdueFollowUps.slice(0, 6).map(({ enquiry, info }) => (
+                        <div key={`alert-etod-${enquiry.id}`} className="p-2.5 rounded-xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/60 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-black text-slate-900 dark:text-white truncate">
+                              {enquiry.studentName}
+                              {enquiry.entranceTestResult && enquiry.entranceTestResult !== "Pending" ? ` · ${enquiry.entranceTestResult}` : ""}
+                              {enquiry.entranceTestMarks ? ` (${enquiry.entranceTestMarks})` : ""}
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                              {info ? `Due ${info.dmy} (${Math.abs(info.diffDays)}d overdue)` : `Test Date: ${enquiry.entranceTestDate || "Recorded"}`} · 📞 {enquiry.contactNo}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={`tel:${(enquiry.contactNo || "").replace(/\D/g, "")}`}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                            >
+                              Call
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsFollowUpAlertsModalOpen(false);
+                                setReschedulingEnquiry(enquiry);
+                                setReschedulePreserveEntranceStatus(true);
+                                setRescheduleCustomDate(dmyToYmd(getFutureDateDMY(1)));
+                                setRescheduleNote(enquiry.followUpRemarks || "");
+                                setRescheduleAmountPaid(enquiry.amountPaid && enquiry.amountPaid > 0 ? String(enquiry.amountPaid) : "");
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              Schedule Call
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {entranceTodayFollowUps.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-black text-purple-800 dark:text-purple-300 uppercase tracking-wide">
+                        Entrance Test · Today ({entranceTodayFollowUps.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFollowUpHubCollapsed(false);
+                          setFollowUpTab("entrance");
+                          setEntranceSubTab("today");
+                          setIsFollowUpAlertsModalOpen(false);
+                        }}
+                        className="text-[11px] font-extrabold text-purple-700 hover:underline cursor-pointer"
+                      >
+                        Open Entrance Test Today →
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {entranceTodayFollowUps.slice(0, 6).map(({ enquiry }) => (
+                        <div key={`alert-ettd-${enquiry.id}`} className="p-2.5 rounded-xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/60 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-black text-slate-900 dark:text-white truncate">
+                              {enquiry.studentName}
+                              {enquiry.entranceTestResult && enquiry.entranceTestResult !== "Pending" ? ` · ${enquiry.entranceTestResult}` : ""}
+                              {enquiry.entranceTestMarks ? ` (${enquiry.entranceTestMarks})` : ""}
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                              Class {enquiry.applyingForClass} · 📞 {enquiry.contactNo}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={`tel:${(enquiry.contactNo || "").replace(/\D/g, "")}`}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                            >
+                              Call
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsFollowUpAlertsModalOpen(false);
+                                openFollowUpNotepad(enquiry);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                            >
+                              Notepad
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
