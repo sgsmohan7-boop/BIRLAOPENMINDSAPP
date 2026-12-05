@@ -120,7 +120,7 @@ import {
   getDeletedEnquiryIds,
   deduplicateEnquiries
 } from "../utils/storage";
-import { deleteAudioRecordingBlob, formatAudioDuration, sanitizeAudioDuration } from "../utils/audioStorage";
+import { deleteAudioRecordingBlob, findAudioRecordingBlob, formatAudioDuration, sanitizeAudioDuration, saveAudioRecordingBlob } from "../utils/audioStorage";
 import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, deleteDocument, getNextDailyTokenNo, isFirestoreQuotaExhausted, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore } from "../utils/firebase";
 import { printOfficialAdmissionForm } from "../utils/printAdmissionForm";
 import { normalizeCounsellorIdentity } from "../utils/counsellorNormalizer";
@@ -641,6 +641,7 @@ export default function CounsellingPortal({
           audioRecording: {
             ...sharedAudio,
             id: `${sharedAudio.id || e.id || e.enquiryNo}-SIB`,
+            storageKey: sharedAudio.storageKey || sharedAudio.id,
             enquiryNo: e.enquiryNo || e.id,
             studentName: e.studentName,
             isJointSiblingSession: true,
@@ -2920,6 +2921,22 @@ export default function CounsellingPortal({
     const removeIdsLower = new Set<string>();
     const currentEntries = Array.isArray(parentSelfEntries) ? parentSelfEntries : [];
 
+    const targetIdsLower = new Set(targets.map(t => (t?.id || "").trim().toLowerCase()).filter(Boolean));
+    const targetNosLower = new Set(targets.map(t => (t?.enquiryNo || "").trim().toLowerCase()).filter(Boolean));
+    const activeParentIdsNeededBySurvivors = new Set(
+      safeEnquiries
+        .filter((e) => {
+          if (!e) return false;
+          const eIdL = (e.id || "").trim().toLowerCase();
+          const eNoL = (e.enquiryNo || "").trim().toLowerCase();
+          if (eIdL && targetIdsLower.has(eIdL)) return false;
+          if (eNoL && !eIdL.includes("__") && targetNosLower.has(eNoL)) return false;
+          return true;
+        })
+        .map((e) => (e.sourceParentEntryId || "").trim().toLowerCase())
+        .filter(Boolean)
+    );
+
     targets.forEach((target) => {
       if (!target) return;
       const tId = (target.id || "").trim();
@@ -2927,17 +2944,24 @@ export default function CounsellingPortal({
       const tNoLower = (target.enquiryNo || "").trim().toLowerCase();
       const isCollision = tId.includes("__");
       if (target.sourceParentEntryId) {
-        removeIdsLower.add(target.sourceParentEntryId.trim().toLowerCase());
+        const srcLower = target.sourceParentEntryId.trim().toLowerCase();
+        if (!activeParentIdsNeededBySurvivors.has(srcLower)) {
+          removeIdsLower.add(srcLower);
+        }
       }
       if (isCollision) {
         const suffix = tIdLower.slice(tIdLower.indexOf("__") + 2).trim();
         if (suffix.startsWith("pse-") || suffix.startsWith("onl-")) {
-          removeIdsLower.add(suffix.replace(/_(\d{1,2})$/, ""));
+          const cleanSuffix = suffix.replace(/_(\d{1,2})$/, "");
+          if (!activeParentIdsNeededBySurvivors.has(cleanSuffix)) {
+            removeIdsLower.add(cleanSuffix);
+          }
         }
       }
       currentEntries.forEach((p) => {
         if (!p || !p.id) return;
         const pid = p.id.trim().toLowerCase();
+        if (activeParentIdsNeededBySurvivors.has(pid)) return;
         if (pid === tIdLower || (target.sourceParentEntryId && pid === target.sourceParentEntryId.trim().toLowerCase())) {
           removeIdsLower.add(pid);
           return;
@@ -2971,20 +2995,137 @@ export default function CounsellingPortal({
       setParentSelfEntries(nextParents);
       notifyParentEntriesChanged(nextParents);
     }
-  }, [parentSelfEntries, notifyParentEntriesChanged]);
+  }, [parentSelfEntries, safeEnquiries, notifyParentEntriesChanged]);
+
+  const preserveSiblingAudioAndCleanupBlobs = React.useCallback(async (targets: CounsellingEnquiry[]) => {
+    if (!Array.isArray(targets) || targets.length === 0) return;
+
+    const targetIdsLower = new Set(targets.map(t => (t?.id || "").trim().toLowerCase()).filter(Boolean));
+    const targetNosLower = new Set(targets.map(t => (t?.enquiryNo || "").trim().toLowerCase()).filter(Boolean));
+
+    const survivingEnquiries = safeEnquiries.filter((e) => {
+      if (!e) return false;
+      const eIdL = (e.id || "").trim().toLowerCase();
+      const eNoL = (e.enquiryNo || "").trim().toLowerCase();
+      if (eIdL && targetIdsLower.has(eIdL)) return false;
+      if (eNoL && !eIdL.includes("__") && targetNosLower.has(eNoL)) return false;
+      return true;
+    });
+
+    const rawEnquiriesList = Array.isArray(enquiries) ? enquiries : [];
+
+    // 1. If a deleted target shares a joint sibling audio with a surviving sibling, ensure the survivor
+    //    has an independent persisted audioRecording + IndexedDB blob before target is deleted
+    for (const target of targets) {
+      if (!target?.audioRecording) continue;
+      const srcAudio = target.audioRecording;
+      const tNoLower = (target.enquiryNo || "").trim().toLowerCase();
+      const tSibNoLower = (target.siblingEnquiryNo || "").trim().toLowerCase();
+      const tSrcLower = (target.sourceParentEntryId || "").trim().toLowerCase();
+      const tStorageLower = (srcAudio.storageKey || srcAudio.id || "").trim().toLowerCase();
+      const tFileLower = (srcAudio.fileName || "").trim().toLowerCase();
+
+      const matchingSurvivors = survivingEnquiries.filter((s) => {
+        const sNoLower = (s.enquiryNo || "").trim().toLowerCase();
+        const sSibNoLower = (s.siblingEnquiryNo || "").trim().toLowerCase();
+        const sSrcLower = (s.sourceParentEntryId || "").trim().toLowerCase();
+        const sStorageLower = (s.audioRecording?.storageKey || s.audioRecording?.id || "").trim().toLowerCase();
+        const sFileLower = (s.audioRecording?.fileName || "").trim().toLowerCase();
+
+        const isLinkedSibling =
+          (tSibNoLower && sNoLower && tSibNoLower === sNoLower) ||
+          (sSibNoLower && tNoLower && sSibNoLower === tNoLower) ||
+          (tSrcLower && sSrcLower && tSrcLower === sSrcLower);
+        const sharesAudioRef =
+          (tStorageLower && sStorageLower && tStorageLower === sStorageLower) ||
+          (tFileLower && sFileLower && tFileLower === sFileLower);
+
+        return isLinkedSibling || sharesAudioRef;
+      });
+
+      if (matchingSurvivors.length > 0) {
+        // Ensure IndexedDB blob exists under the survivor's storageKey/enquiryNo if it was only stored under target's key
+        const existingBlob = await findAudioRecordingBlob([
+          srcAudio.storageKey,
+          srcAudio.id,
+          srcAudio.fileName,
+          target.enquiryNo,
+          target.id
+        ]).catch(() => null);
+
+        for (const surv of matchingSurvivors) {
+          const rawSurv = rawEnquiriesList.find((r) => r.id === surv.id || (surv.enquiryNo && r.enquiryNo === surv.enquiryNo)) || surv;
+          const survAudio = rawSurv.audioRecording || surv.audioRecording;
+          const preservedStorageKey = survAudio?.storageKey || srcAudio.storageKey || srcAudio.id || (surv.enquiryNo || surv.id);
+
+          if (existingBlob && preservedStorageKey) {
+            await saveAudioRecordingBlob(preservedStorageKey, existingBlob).catch(() => {});
+          }
+          if (existingBlob && surv.enquiryNo) {
+            await saveAudioRecordingBlob(surv.enquiryNo.trim(), existingBlob).catch(() => {});
+          }
+
+          // Persist audioRecording onto the raw survivor record if it wasn't saved directly or lacked storageKey
+          if (!rawSurv.audioRecording || !rawSurv.audioRecording.storageKey) {
+            const promotedAudio: CounsellingAudioRecord = {
+              ...srcAudio,
+              ...(rawSurv.audioRecording || {}),
+              id: rawSurv.audioRecording?.id || `${srcAudio.id || surv.id || surv.enquiryNo}-SIB`,
+              storageKey: preservedStorageKey,
+              enquiryNo: surv.enquiryNo || surv.id,
+              studentName: surv.studentName,
+              isJointSiblingSession: true,
+              jointSiblingNames: srcAudio.jointSiblingNames || `${target.studentName} & ${surv.studentName}`
+            };
+            onSaveEnquiry({
+              ...rawSurv,
+              audioRecording: promotedAudio
+            });
+          }
+        }
+      }
+    }
+
+    // 2. Build protected set of ALL audio keys still referenced by ANY surviving enquiry
+    const protectedAudioKeys = new Set<string>();
+    survivingEnquiries.forEach((e) => {
+      if (e.id) protectedAudioKeys.add(e.id.trim().toLowerCase());
+      if (e.enquiryNo) {
+        protectedAudioKeys.add(e.enquiryNo.trim().toLowerCase());
+        protectedAudioKeys.add(`audio-${e.enquiryNo.trim().toLowerCase()}`);
+      }
+      const rec = e.audioRecording;
+      if (rec) {
+        if (rec.id) protectedAudioKeys.add(rec.id.trim().toLowerCase());
+        if (rec.storageKey) protectedAudioKeys.add(rec.storageKey.trim().toLowerCase());
+        if (rec.fileName) protectedAudioKeys.add(rec.fileName.trim().toLowerCase());
+      }
+    });
+
+    // 3. Only delete IndexedDB blobs that are NOT protected by any surviving enquiry
+    const audioKeysToDelete = new Set<string>();
+    targets.forEach((t) => {
+      const candidates = [t.id, t.enquiryNo, t.audioRecording?.id, t.audioRecording?.storageKey];
+      candidates.forEach((c) => {
+        if (!c) return;
+        const clean = c.trim();
+        if (clean && !protectedAudioKeys.has(clean.toLowerCase())) {
+          audioKeysToDelete.add(clean);
+        }
+      });
+    });
+
+    if (audioKeysToDelete.size > 0) {
+      await Promise.allSettled(Array.from(audioKeysToDelete).map((k) => deleteAudioRecordingBlob(k)));
+    }
+  }, [safeEnquiries, enquiries, onSaveEnquiry]);
 
   const handleConfirmDeleteEnquiry = async () => {
     if (!enquiryToDelete) return;
     const target = enquiryToDelete;
     setEnquiryToDelete(null);
 
-    const audioKeys = new Set<string>();
-    if (target.id) audioKeys.add(target.id);
-    if (target.audioRecording?.id) audioKeys.add(target.audioRecording.id);
-    if (target.audioRecording?.storageKey) audioKeys.add(target.audioRecording.storageKey);
-    if (audioKeys.size > 0) {
-      await Promise.allSettled(Array.from(audioKeys).map((k) => deleteAudioRecordingBlob(k)));
-    }
+    await preserveSiblingAudioAndCleanupBlobs([target]);
 
     pruneLinkedParentEntriesForTargets([target]);
     setSelectedEnquiryIds((prev) => prev.filter((id) => id !== target.id));
@@ -3806,6 +3947,7 @@ export default function CounsellingPortal({
         audioRecording: sharedAudio ? {
           ...sharedAudio,
           id: `${sharedAudio.id || sibCandidateNo}-SIB`,
+          storageKey: sharedAudio.storageKey || sharedAudio.id,
           enquiryNo: sibCandidateNo,
           studentName: siblingFormData.studentName,
           isJointSiblingSession: true,
@@ -4144,15 +4286,7 @@ export default function CounsellingPortal({
     if (selectedEnquiry && idSet.has(selectedEnquiry.id)) setSelectedEnquiry(null);
     if (inspectingEnquiry && idSet.has(inspectingEnquiry.id)) setInspectingEnquiry(null);
 
-    const audioKeys = new Set<string>();
-    targets.forEach((t) => {
-      if (t.id) audioKeys.add(t.id);
-      if (t.audioRecording?.id) audioKeys.add(t.audioRecording.id);
-      if (t.audioRecording?.storageKey) audioKeys.add(t.audioRecording.storageKey);
-    });
-    if (audioKeys.size > 0) {
-      await Promise.allSettled(Array.from(audioKeys).map((k) => deleteAudioRecordingBlob(k)));
-    }
+    await preserveSiblingAudioAndCleanupBlobs(targets);
 
     pruneLinkedParentEntriesForTargets(targets);
 
@@ -11166,6 +11300,7 @@ Warm regards,
 
               <AudioMeetingRecorder
                 key={`recorder-${formData.id || formData.enquiryNo || 'new'}`}
+                enquiryId={formData.id}
                 enquiryNo={formData.enquiryNo}
                 studentName={formData.studentName}
                 applyingForClass={formData.applyingForClass}
@@ -11182,8 +11317,20 @@ Warm regards,
                   const latestForm = formDataRef.current;
                   const latestSib = siblingFormDataRef.current;
                   const safeDur = sanitizeAudioDuration(audioRec.durationSeconds, 0);
+                  const prevAudio: any = latestForm.audioRecording;
+                  const sameRecording = Boolean(
+                    prevAudio &&
+                    ((audioRec.fileName && prevAudio.fileName && audioRec.fileName.toLowerCase() === prevAudio.fileName.toLowerCase()) ||
+                      (audioRec.storageKey && prevAudio.storageKey && audioRec.storageKey.toLowerCase() === prevAudio.storageKey.toLowerCase()) ||
+                      (audioRec.id && prevAudio.id && audioRec.id.toLowerCase() === prevAudio.id.toLowerCase()))
+                  );
                   const normalizedAudioRec: CounsellingAudioRecord = {
                     ...audioRec,
+                    ...(sameRecording && prevAudio?.cloudR2Synced && !(audioRec as any).cloudR2Synced ? { cloudR2Synced: true } : {}),
+                    ...(sameRecording && prevAudio?.audioUrl && !(audioRec as any).audioUrl ? { audioUrl: prevAudio.audioUrl } : {}),
+                    ...(sameRecording && prevAudio?.driveFileUrl && !audioRec.driveFileUrl ? { driveFileUrl: prevAudio.driveFileUrl } : {}),
+                    ...(sameRecording && prevAudio?.driveFileId && !audioRec.driveFileId ? { driveFileId: prevAudio.driveFileId } : {}),
+                    ...(sameRecording && prevAudio?.driveSyncedAt && !audioRec.driveSyncedAt ? { driveSyncedAt: prevAudio.driveSyncedAt } : {}),
                     durationSeconds: safeDur,
                     ...(safeDur > 0 && (!audioRec.durationFormatted || audioRec.durationFormatted === "00:00")
                       ? { durationFormatted: formatAudioDuration(safeDur) }
@@ -12095,11 +12242,39 @@ Warm regards,
                 <span className="text-slate-400 font-medium">Counsellor:</span>
                 <span className="font-semibold text-orange-600 dark:text-orange-400">{enquiryToDelete.counsellorName || "Unassigned"}</span>
               </div>
-              {enquiryToDelete.audioRecording && (
-                <div className="pt-1 border-t border-slate-200 dark:border-slate-700 flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-medium text-[11px]">
-                  <span>🎙️ Attached meeting audio recording will also be permanently cleared.</span>
-                </div>
-              )}
+              {enquiryToDelete.audioRecording && (() => {
+                const delNo = (enquiryToDelete.enquiryNo || "").trim().toLowerCase();
+                const delSibNo = (enquiryToDelete.siblingEnquiryNo || "").trim().toLowerCase();
+                const delSrc = (enquiryToDelete.sourceParentEntryId || "").trim().toLowerCase();
+                const delFile = (enquiryToDelete.audioRecording.fileName || "").trim().toLowerCase();
+                const delKey = (enquiryToDelete.audioRecording.storageKey || enquiryToDelete.audioRecording.id || "").trim().toLowerCase();
+                const hasSiblingSharingAudio = safeEnquiries.some((e) => {
+                  if (!e || e.id === enquiryToDelete.id) return false;
+                  const eNo = (e.enquiryNo || "").trim().toLowerCase();
+                  const eSibNo = (e.siblingEnquiryNo || "").trim().toLowerCase();
+                  const eSrc = (e.sourceParentEntryId || "").trim().toLowerCase();
+                  const eFile = (e.audioRecording?.fileName || "").trim().toLowerCase();
+                  const eKey = (e.audioRecording?.storageKey || e.audioRecording?.id || "").trim().toLowerCase();
+                  return Boolean(
+                    (delSibNo && eNo && delSibNo === eNo) ||
+                    (eSibNo && delNo && eSibNo === delNo) ||
+                    (delSrc && eSrc && delSrc === eSrc) ||
+                    (delFile && eFile && delFile === eFile) ||
+                    (delKey && eKey && delKey === eKey)
+                  );
+                });
+                return (
+                  <div className={`pt-1 border-t border-slate-200 dark:border-slate-700 flex items-center gap-1.5 font-medium text-[11px] ${
+                    hasSiblingSharingAudio ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"
+                  }`}>
+                    <span>
+                      {hasSiblingSharingAudio
+                        ? "🎙️ Shared sibling meeting audio will be preserved safely on the remaining sibling record."
+                        : "🎙️ Attached meeting audio recording will also be permanently cleared."}
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">

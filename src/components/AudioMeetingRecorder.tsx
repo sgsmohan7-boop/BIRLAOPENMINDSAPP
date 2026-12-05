@@ -80,6 +80,7 @@ export interface DialogueTurn {
 }
 
 interface AudioMeetingRecorderProps {
+  enquiryId?: string;
   enquiryNo: string;
   studentName: string;
   counsellorId: string;
@@ -834,6 +835,7 @@ const encodePcm16ToWavBase64 = (samples: Int16Array, sampleRate: number = 16000)
 };
 
 export default function AudioMeetingRecorder({
+  enquiryId,
   enquiryNo,
   studentName,
   counsellorId,
@@ -2324,7 +2326,8 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
 
         const now = new Date();
         const recordedTimestamp = `${now.toLocaleDateString()} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-        const fileName = `${enquiryNo || "ENQ"}_Meeting_${now.toISOString().slice(0, 10)}.webm`;
+        const safeEnqRef = (enquiryNo || "").trim() || (enquiryId || "").trim() || `ENQ-${Date.now()}`;
+        const fileName = `${safeEnqRef}_Meeting_${now.toISOString().slice(0, 10)}.webm`;
         const recordingId = fileName;
 
         // 1. Save binary Blob immediately into IndexedDB (~50-200ms even for 40-min audio)
@@ -2392,6 +2395,7 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
 
         // 3. Dispatch non-blocking background Cloud R2 + Server + Drive upload queue (survives form save/close!)
         enqueueBackgroundAudioUpload({
+          enquiryId,
           enquiryNo: enquiryNo || "ENQ-PENDING",
           recordingId,
           storageKey: recordingId,
@@ -2470,8 +2474,9 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
         });
       }
 
-      const recordingId = `AUDIO-${enquiryNo || Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-      const canonicalFileName = file.name || `${enquiryNo || "ENQ"}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`;
+      const safeEnqRef = (enquiryNo || "").trim() || (enquiryId || "").trim() || `ENQ-${Date.now()}`;
+      const recordingId = `AUDIO-${safeEnqRef}-${Math.random().toString(36).substring(2, 7)}`;
+      const canonicalFileName = file.name || `${safeEnqRef}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`;
       await saveAudioRecordingBlob(recordingId, file);
       await saveAudioRecordingBlob(canonicalFileName, file);
       if (enquiryNo) await saveAudioRecordingBlob(enquiryNo.trim(), file);
@@ -2521,6 +2526,7 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
 
       // Dispatch background Cloud R2 + Server + Drive upload + optional AI transcription
       enqueueBackgroundAudioUpload({
+        enquiryId,
         enquiryNo: enquiryNo || "ENQ-PENDING",
         recordingId,
         storageKey: recordingId,
@@ -3175,6 +3181,7 @@ CONFIDENTIAL - FOR INTERNAL ADMISSIONS AUDIT & MANAGEMENT QUALITY COACHING ONLY
 
       // Enqueue non-blocking background upload to Cloud R2 + Server
       enqueueBackgroundAudioUpload({
+        enquiryId,
         enquiryNo: targetEnqNo,
         recordingId,
         storageKey: recordingId,

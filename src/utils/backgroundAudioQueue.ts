@@ -38,6 +38,7 @@ export interface BackgroundAudioCompletionResult {
   enquiryId?: string;
   enquiryNo: string;
   recordingId: string;
+  storageKey?: string;
   fileName: string;
   durationSeconds: number;
   r2Synced: boolean;
@@ -75,6 +76,12 @@ export interface BackgroundAudioQueueSnapshot {
   lastCompleted: (BackgroundAudioCompletionResult & { timestamp: number }) | null;
 }
 
+const PENDING_JOBS_STORAGE_KEY = "bomis_pending_audio_uploads_v1";
+const AUTO_RETRY_DELAYS_MS = [20000, 60000, 180000];
+const UPLOAD_REQUEST_TIMEOUT_MS = 90000;
+const MAX_RAW_SERVER_UPLOAD_BYTES = 30 * 1024 * 1024;
+const MAX_JSON_SERVER_UPLOAD_BYTES = 21 * 1024 * 1024;
+
 const queuedList: BackgroundAudioJob[] = [];
 const failedList: Array<{ job: BackgroundAudioJob; error: string }> = [];
 let currentActiveJob: {
@@ -83,12 +90,14 @@ let currentActiveJob: {
 } | null = null;
 let lastCompletedResult: (BackgroundAudioCompletionResult & { timestamp: number }) | null = null;
 let workerActive = false;
-let expressBackendAvailable: boolean | null = null;
+let rawUploadEndpointMissing = false;
+let autoRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 const stateListeners = new Set<(snap: BackgroundAudioQueueSnapshot) => void>();
 const completionListeners = new Set<(res: BackgroundAudioCompletionResult) => void>();
 
 let globalListenersInitialized = false;
+let persistedJobsHydrated = false;
 
 export function buildBackgroundAudioJobKey(params: {
   enquiryNo?: string;
@@ -103,6 +112,142 @@ export function buildBackgroundAudioJobKey(params: {
     (params.recordingId || "").trim() ||
     `audio_${Date.now()}`;
   return raw.toLowerCase();
+}
+
+function jobsMatch(a: BackgroundAudioJob, b: BackgroundAudioJob): boolean {
+  const keyA = (a.jobKey || buildBackgroundAudioJobKey(a)).trim().toLowerCase();
+  const keyB = (b.jobKey || buildBackgroundAudioJobKey(b)).trim().toLowerCase();
+  if (keyA && keyB && keyA === keyB) return true;
+  const fileA = (a.fileName || "").trim().toLowerCase();
+  const fileB = (b.fileName || "").trim().toLowerCase();
+  if (fileA && fileB && fileA === fileB) return true;
+  const skA = (a.storageKey || "").trim().toLowerCase();
+  const skB = (b.storageKey || "").trim().toLowerCase();
+  if (skA && skB && skA === skB) return true;
+  return false;
+}
+
+function serializeJobForStorage(job: BackgroundAudioJob): Omit<BackgroundAudioJob, "blob" | "fallbackBase64Data" | "liveTurnsText" | "meetingTextSummary"> {
+  return {
+    jobKey: job.jobKey || buildBackgroundAudioJobKey(job),
+    enquiryId: job.enquiryId,
+    enquiryNo: job.enquiryNo,
+    recordingId: job.recordingId,
+    storageKey: job.storageKey,
+    fileName: job.fileName,
+    mimeType: job.mimeType,
+    durationSeconds: job.durationSeconds,
+    fileSizeBytes: job.fileSizeBytes,
+    studentName: job.studentName,
+    counsellorId: job.counsellorId,
+    counsellorName: job.counsellorName,
+    applyingForClass: job.applyingForClass,
+    parentLanguage: job.parentLanguage,
+    audioSource: job.audioSource,
+    runServerTranscribe: false,
+    attemptsMade: job.attemptsMade || 0
+  };
+}
+
+function persistPendingJobs() {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    const allJobs: BackgroundAudioJob[] = [];
+    if (currentActiveJob?.job) allJobs.push(currentActiveJob.job);
+    queuedList.forEach((j) => {
+      if (!allJobs.some((existing) => jobsMatch(existing, j))) {
+        allJobs.push(j);
+      }
+    });
+    failedList.forEach((f) => {
+      if (!allJobs.some((existing) => jobsMatch(existing, f.job))) {
+        allJobs.push(f.job);
+      }
+    });
+
+    if (allJobs.length === 0) {
+      localStorage.removeItem(PENDING_JOBS_STORAGE_KEY);
+    } else {
+      const compact = allJobs.slice(0, 50).map(serializeJobForStorage);
+      localStorage.setItem(PENDING_JOBS_STORAGE_KEY, JSON.stringify(compact));
+    }
+  } catch {}
+}
+
+function hydratePersistedJobs() {
+  if (persistedJobsHydrated || typeof window === "undefined" || !window.localStorage) return;
+  persistedJobsHydrated = true;
+  try {
+    const raw = localStorage.getItem(PENDING_JOBS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return;
+    let added = false;
+    for (const item of parsed) {
+      if (!item || !item.fileName) continue;
+      const job: BackgroundAudioJob = {
+        ...item,
+        jobKey: item.jobKey || buildBackgroundAudioJobKey(item)
+      };
+      const alreadyTracked =
+        (currentActiveJob && jobsMatch(currentActiveJob.job, job)) ||
+        queuedList.some((q) => jobsMatch(q, job)) ||
+        failedList.some((f) => jobsMatch(f.job, job));
+      if (!alreadyTracked) {
+        queuedList.push(job);
+        added = true;
+      }
+    }
+    if (added) {
+      setTimeout(() => {
+        void runQueueWorker();
+      }, 1500);
+    }
+  } catch {}
+}
+
+function clearAutoRetryTimer() {
+  if (autoRetryTimer) {
+    clearTimeout(autoRetryTimer);
+    autoRetryTimer = null;
+  }
+}
+
+function scheduleAutoRetryIfNeeded() {
+  if (typeof window === "undefined") return;
+  if (failedList.length === 0) {
+    clearAutoRetryTimer();
+    return;
+  }
+  if (autoRetryTimer) return;
+  const maxAttempts = failedList.reduce((m, f) => Math.max(m, f.job.attemptsMade || 1), 1);
+  const delayIdx = Math.min(AUTO_RETRY_DELAYS_MS.length - 1, Math.max(0, maxAttempts - 1));
+  const delayMs = AUTO_RETRY_DELAYS_MS[delayIdx];
+  autoRetryTimer = setTimeout(() => {
+    autoRetryTimer = null;
+    if (failedList.length > 0 && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+      retryFailedBackgroundAudioUploads();
+    } else if (failedList.length > 0) {
+      scheduleAutoRetryIfNeeded();
+    }
+  }, delayMs);
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = UPLOAD_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  if (typeof AbortController === "undefined") {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function getSnapshot(): BackgroundAudioQueueSnapshot {
@@ -145,10 +290,12 @@ function notifySubscribers() {
 }
 
 function ensureGlobalListeners() {
+  hydratePersistedJobs();
   if (globalListenersInitialized || typeof window === "undefined") return;
   globalListenersInitialized = true;
 
   window.addEventListener("beforeunload", (e) => {
+    persistPendingJobs();
     if (currentActiveJob || queuedList.length > 0) {
       const msg = "Meeting audio is still uploading to Cloud Vault in background. Closing now may interrupt upload.";
       e.preventDefault();
@@ -161,6 +308,10 @@ function ensureGlobalListeners() {
     if (failedList.length > 0) {
       setTimeout(() => {
         retryFailedBackgroundAudioUploads();
+      }, 1200);
+    } else if (queuedList.length > 0 && !workerActive) {
+      setTimeout(() => {
+        void runQueueWorker();
       }, 1200);
     }
   });
@@ -231,6 +382,108 @@ async function resolveJobBlob(job: BackgroundAudioJob): Promise<Blob | null> {
   return null;
 }
 
+async function uploadAudioToServerBackend(
+  job: BackgroundAudioJob,
+  audioBlob: Blob,
+  mimeType: string,
+  safeDur: number
+): Promise<{ serverAudioUrl?: string; r2Synced: boolean }> {
+  let serverAudioUrl: string | undefined;
+  let r2Synced = false;
+
+  // Keep header compact (< 2KB) to avoid HTTP 431 Request Header Fields Too Large
+  const compactMeta = {
+    enquiryNo: job.enquiryNo || "ENQ-PENDING",
+    id: job.recordingId,
+    storageKey: job.storageKey || job.recordingId,
+    filename: job.fileName,
+    mimeType,
+    durationSeconds: safeDur,
+    counsellorId: job.counsellorId || "COUNSELLOR-01",
+    counsellorName: (job.counsellorName || "Admissions Counsellor").slice(0, 80),
+    studentName: (job.studentName || "Student Enquiry").slice(0, 80)
+  };
+  const encodedMetaHeader = encodeURIComponent(JSON.stringify(compactMeta));
+
+  // Prefer binary raw upload (avoids 33% base64 bloat under Cloud Run 32MB cap)
+  if (!rawUploadEndpointMissing && audioBlob.size <= MAX_RAW_SERVER_UPLOAD_BYTES) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const resp = await fetchWithTimeout("/api/upload-audio-raw", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "x-audio-meta": encodedMetaHeader
+          },
+          body: audioBlob
+        });
+        if (resp.status === 404) {
+          rawUploadEndpointMissing = true;
+          break;
+        }
+        const ct = (resp.headers.get("content-type") || "").toLowerCase();
+        if (resp.ok && ct.includes("application/json")) {
+          const res = await resp.json();
+          if (res?.success && res?.audioUrl) {
+            serverAudioUrl = res.audioUrl;
+            if (res.r2Synced) r2Synced = true;
+            return { serverAudioUrl, r2Synced };
+          }
+        }
+        if (resp.status === 413) {
+          break;
+        }
+      } catch {
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1200));
+      }
+    }
+  }
+
+  // Fallback to base64 JSON endpoint only when raw endpoint returned 404 and payload fits 32MB Cloud Run limit
+  if (rawUploadEndpointMissing && audioBlob.size <= MAX_JSON_SERVER_UPLOAD_BYTES) {
+    const base64Data = await blobToDataUrl(audioBlob);
+    if (base64Data) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const resp = await fetchWithTimeout("/api/upload-audio", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enquiryNo: job.enquiryNo || "ENQ-PENDING",
+              id: job.recordingId,
+              storageKey: job.storageKey || job.recordingId,
+              audioBase64: base64Data,
+              filename: job.fileName,
+              mimeType,
+              durationSeconds: safeDur,
+              meetingTextSummary: job.meetingTextSummary || "",
+              counsellorId: job.counsellorId || "COUNSELLOR-01",
+              counsellorName: job.counsellorName || "Admissions Counsellor",
+              studentName: job.studentName || "Student Enquiry"
+            })
+          });
+          const ct = (resp.headers.get("content-type") || "").toLowerCase();
+          if (resp.ok && ct.includes("application/json")) {
+            const res = await resp.json();
+            if (res?.success && res?.audioUrl) {
+              serverAudioUrl = res.audioUrl;
+              if (res.r2Synced) r2Synced = true;
+              break;
+            }
+          }
+          if (resp.status === 404 || resp.status === 413) {
+            break;
+          }
+        } catch {
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    }
+  }
+
+  return { serverAudioUrl, r2Synced };
+}
+
 async function processSingleJob(job: BackgroundAudioJob): Promise<void> {
   const jobKey = job.jobKey || buildBackgroundAudioJobKey(job);
   const safeDur = sanitizeAudioDuration(job.durationSeconds, 10);
@@ -273,76 +526,46 @@ async function processSingleJob(job: BackgroundAudioJob): Promise<void> {
     console.warn(`[BackgroundAudioQueue] Direct R2 warning for ${job.fileName}:`, err);
   }
 
-  // 2. Express Server Vault + Optional Gemini Enhancement (only if Express server is present on this origin)
-  const MAX_SERVER_BASE64_BYTES = 45 * 1024 * 1024;
-  if (expressBackendAvailable !== false && audioBlob.size <= MAX_SERVER_BASE64_BYTES) {
-    currentActiveJob = { job: { ...job, jobKey, fileSizeBytes: audioBlob.size }, phase: "uploading_server" };
-    notifySubscribers();
+  // 2. Express Server Vault + Optional Gemini Enhancement
+  currentActiveJob = { job: { ...job, jobKey, fileSizeBytes: audioBlob.size }, phase: "uploading_server" };
+  notifySubscribers();
 
-    const base64Data = await blobToDataUrl(audioBlob);
-    if (base64Data) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          const resp = await fetch("/api/upload-audio", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              enquiryNo: job.enquiryNo || "ENQ-PENDING",
-              id: job.recordingId,
-              audioBase64: base64Data,
-              filename: job.fileName,
-              mimeType,
-              durationSeconds: safeDur,
-              meetingTextSummary: job.meetingTextSummary || "",
-              counsellorId: job.counsellorId || "COUNSELLOR-01",
-              counsellorName: job.counsellorName || "Admissions Counsellor",
-              studentName: job.studentName || "Student Enquiry"
-            })
-          });
-          const ct = (resp.headers.get("content-type") || "").toLowerCase();
-          if (!ct.includes("application/json")) {
-            expressBackendAvailable = false;
-            break;
+  const serverResult = await uploadAudioToServerBackend(job, audioBlob, mimeType, safeDur);
+  if (serverResult.serverAudioUrl) {
+    serverAudioUrl = serverResult.serverAudioUrl;
+  }
+  if (serverResult.r2Synced) {
+    r2Synced = true;
+  }
+
+  // Optional non-blocking transcription enhancement (<= 16MB raw blob so JSON stays within Gemini inline limit)
+  if (job.runServerTranscribe && audioBlob.size <= 16 * 1024 * 1024) {
+    try {
+      const base64Data = await blobToDataUrl(audioBlob);
+      if (base64Data) {
+        const resp = await fetchWithTimeout("/api/transcribe-meeting-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audioBase64: base64Data,
+            mimeType,
+            liveSpeechText: job.liveTurnsText || "",
+            counsellorName: job.counsellorName || "Admissions Counsellor",
+            counsellorId: job.counsellorId || "COUNSELLOR-01",
+            studentName: job.studentName || "Student Enquiry",
+            applyingForClass: job.applyingForClass || "N/A",
+            parentLanguage: job.parentLanguage || "English + Regional (Bilingual)"
+          })
+        });
+        const ct = (resp.headers.get("content-type") || "").toLowerCase();
+        if (resp.ok && ct.includes("application/json")) {
+          const apiRes = await resp.json();
+          if (apiRes?.success && apiRes?.transcript) {
+            enhancedTranscript = apiRes.transcript;
           }
-          expressBackendAvailable = true;
-          const res = await resp.json();
-          if (res?.success && res?.audioUrl) {
-            serverAudioUrl = res.audioUrl;
-            if (res.r2Synced) r2Synced = true;
-            break;
-          }
-        } catch {
-          if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
         }
       }
-
-      // Optional non-blocking transcription enhancement (<= 16MB raw blob so JSON stays within Gemini inline limit)
-      if (expressBackendAvailable === true && job.runServerTranscribe && audioBlob.size <= 16 * 1024 * 1024) {
-        try {
-          const resp = await fetch("/api/transcribe-meeting-audio", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              audioBase64: base64Data,
-              mimeType,
-              liveSpeechText: job.liveTurnsText || "",
-              counsellorName: job.counsellorName || "Admissions Counsellor",
-              counsellorId: job.counsellorId || "COUNSELLOR-01",
-              studentName: job.studentName || "Student Enquiry",
-              applyingForClass: job.applyingForClass || "N/A",
-              parentLanguage: job.parentLanguage || "English + Regional (Bilingual)"
-            })
-          });
-          const ct = (resp.headers.get("content-type") || "").toLowerCase();
-          if (ct.includes("application/json")) {
-            const apiRes = await resp.json();
-            if (apiRes?.success && apiRes?.transcript) {
-              enhancedTranscript = apiRes.transcript;
-            }
-          }
-        } catch {}
-      }
-    }
+    } catch {}
   }
 
   // 3. Silent Google Drive Backup (only if already connected — never pop OAuth prompts in background)
@@ -381,6 +604,7 @@ async function processSingleJob(job: BackgroundAudioJob): Promise<void> {
     console.warn("[BackgroundAudioQueue] Drive silent sync notice:", driveErr);
   }
 
+  // Durable cloud confirmation requires Cloudflare R2 or Google Drive (or Express when R2 synced); if only local server disk succeeded, surface as retryable R2 miss only if no durable URL exists
   if (!r2Synced && !serverAudioUrl && !driveFileUrl) {
     throw new Error("Cloud upload could not reach R2 or Server — check internet connection");
   }
@@ -390,6 +614,7 @@ async function processSingleJob(job: BackgroundAudioJob): Promise<void> {
     enquiryId: job.enquiryId,
     enquiryNo: job.enquiryNo,
     recordingId: job.recordingId,
+    storageKey: job.storageKey,
     fileName: job.fileName,
     durationSeconds: safeDur,
     r2Synced,
@@ -419,26 +644,38 @@ async function runQueueWorker() {
       const jobKey = nextJob.jobKey || buildBackgroundAudioJobKey(nextJob);
       try {
         await processSingleJob(nextJob);
-        // Drop any older failure entry for this jobKey on success
-        const failIdx = failedList.findIndex((f) => (f.job.jobKey || buildBackgroundAudioJobKey(f.job)) === jobKey);
+        const failIdx = failedList.findIndex((f) => jobsMatch(f.job, nextJob));
         if (failIdx >= 0) failedList.splice(failIdx, 1);
       } catch (err: any) {
         const errMsg = err instanceof Error ? err.message : String(err || "Upload failed");
         console.warn(`[BackgroundAudioQueue] Job failed (${nextJob.enquiryNo}):`, errMsg);
-        const existingFailIdx = failedList.findIndex((f) => (f.job.jobKey || buildBackgroundAudioJobKey(f.job)) === jobKey);
-        if (existingFailIdx >= 0) {
-          failedList[existingFailIdx] = { job: nextJob, error: errMsg };
+        const isMissingBlob = /not found in local IndexedDB/i.test(errMsg);
+        if (!isMissingBlob) {
+          const updatedJob: BackgroundAudioJob = {
+            ...nextJob,
+            attemptsMade: (nextJob.attemptsMade || 0) + 1
+          };
+          const existingFailIdx = failedList.findIndex((f) => jobsMatch(f.job, nextJob));
+          if (existingFailIdx >= 0) {
+            failedList[existingFailIdx] = { job: updatedJob, error: errMsg };
+          } else {
+            failedList.push({ job: updatedJob, error: errMsg });
+          }
+          scheduleAutoRetryIfNeeded();
         } else {
-          failedList.push({ job: nextJob, error: errMsg });
+          const existingFailIdx = failedList.findIndex((f) => jobsMatch(f.job, nextJob));
+          if (existingFailIdx >= 0) failedList.splice(existingFailIdx, 1);
         }
       } finally {
         currentActiveJob = null;
+        persistPendingJobs();
         notifySubscribers();
       }
     }
   } finally {
     currentActiveJob = null;
     workerActive = false;
+    persistPendingJobs();
     notifySubscribers();
   }
 }
@@ -452,17 +689,17 @@ export function enqueueBackgroundAudioUpload(job: BackgroundAudioJob): string {
   const jobKey = job.jobKey || buildBackgroundAudioJobKey(job);
   const normalizedJob: BackgroundAudioJob = { ...job, jobKey };
 
-  // Remove any previous failure for the same key
-  const failIdx = failedList.findIndex((f) => (f.job.jobKey || buildBackgroundAudioJobKey(f.job)) === jobKey);
+  // Remove any previous failure for the same key or fileName
+  const failIdx = failedList.findIndex((f) => jobsMatch(f.job, normalizedJob));
   if (failIdx >= 0) failedList.splice(failIdx, 1);
 
-  // Deduplicate / replace queued entry with freshest metadata/blob
-  const qIdx = queuedList.findIndex((j) => (j.jobKey || buildBackgroundAudioJobKey(j)) === jobKey);
+  // Deduplicate / replace queued entry by jobKey, fileName, or storageKey
+  const qIdx = queuedList.findIndex((j) => jobsMatch(j, normalizedJob));
   if (qIdx >= 0) {
     queuedList[qIdx] = { ...queuedList[qIdx], ...normalizedJob };
   } else if (
     currentActiveJob &&
-    (currentActiveJob.job.jobKey || buildBackgroundAudioJobKey(currentActiveJob.job)) === jobKey &&
+    jobsMatch(currentActiveJob.job, normalizedJob) &&
     !normalizedJob.blob
   ) {
     // Already actively uploading this exact recording without newer blob -> skip duplicate enqueue
@@ -472,6 +709,7 @@ export function enqueueBackgroundAudioUpload(job: BackgroundAudioJob): string {
     queuedList.push(normalizedJob);
   }
 
+  persistPendingJobs();
   notifySubscribers();
   void runQueueWorker();
   return jobKey;
@@ -484,7 +722,8 @@ export function isJobInBackgroundAudioQueue(keyOrEnquiryNo: string): boolean {
     currentActiveJob &&
     ((currentActiveJob.job.jobKey || "").toLowerCase() === target ||
       (currentActiveJob.job.enquiryNo || "").trim().toLowerCase() === target ||
-      (currentActiveJob.job.fileName || "").trim().toLowerCase() === target)
+      (currentActiveJob.job.fileName || "").trim().toLowerCase() === target ||
+      (currentActiveJob.job.storageKey || "").trim().toLowerCase() === target)
   ) {
     return true;
   }
@@ -492,33 +731,42 @@ export function isJobInBackgroundAudioQueue(keyOrEnquiryNo: string): boolean {
     (j) =>
       (j.jobKey || "").toLowerCase() === target ||
       (j.enquiryNo || "").trim().toLowerCase() === target ||
-      (j.fileName || "").trim().toLowerCase() === target
+      (j.fileName || "").trim().toLowerCase() === target ||
+      (j.storageKey || "").trim().toLowerCase() === target
   );
 }
 
 export function retryFailedBackgroundAudioUploads(): void {
+  clearAutoRetryTimer();
   if (failedList.length === 0) return;
   const toRetry = failedList.splice(0, failedList.length);
   toRetry.forEach((item) => {
-    queuedList.push(item.job);
+    if (!queuedList.some((q) => jobsMatch(q, item.job))) {
+      queuedList.push(item.job);
+    }
   });
+  persistPendingJobs();
   notifySubscribers();
   void runQueueWorker();
 }
 
 export function dismissFailedBackgroundAudioUploads(): void {
+  clearAutoRetryTimer();
   if (failedList.length === 0) return;
   failedList.splice(0, failedList.length);
+  persistPendingJobs();
   notifySubscribers();
 }
 
 export function getBackgroundAudioQueueSnapshot(): BackgroundAudioQueueSnapshot {
+  ensureGlobalListeners();
   return getSnapshot();
 }
 
 export function subscribeBackgroundAudioQueue(
   listener: (snap: BackgroundAudioQueueSnapshot) => void
 ): () => void {
+  ensureGlobalListeners();
   stateListeners.add(listener);
   try {
     listener(getSnapshot());
@@ -531,6 +779,7 @@ export function subscribeBackgroundAudioQueue(
 export function onBackgroundAudioComplete(
   listener: (res: BackgroundAudioCompletionResult) => void
 ): () => void {
+  ensureGlobalListeners();
   completionListeners.add(listener);
   return () => {
     completionListeners.delete(listener);

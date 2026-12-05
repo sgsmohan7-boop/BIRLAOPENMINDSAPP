@@ -26,8 +26,9 @@ import {
   AlertTriangle
 } from "lucide-react";
 import { CounsellingEnquiry } from "../types";
-import { getAudioRecordingBlob, deleteAudioRecordingBlob, formatAudioDuration, formatAudioFileSize, generateFallbackAudioBlob, ensurePlayableAudioUrl, playWithWebAudio, stopWebAudio } from "../utils/audioStorage";
+import { getAudioRecordingBlob, findAudioRecordingBlob, deleteAudioRecordingBlob, formatAudioDuration, formatAudioFileSize, generateFallbackAudioBlob, ensurePlayableAudioUrl, playWithWebAudio, stopWebAudio } from "../utils/audioStorage";
 import { getAudioVaultSyncInfo, listDriveFiles, DriveFileItem } from "../utils/googleDrive";
+import { loadR2Credentials, getR2AudioBlobDirect, findR2AudioUrl } from "../utils/cloudflareR2Client";
 
 interface VoiceVaultExplorerModalProps {
   isOpen: boolean;
@@ -187,26 +188,59 @@ export default function VoiceVaultExplorerModal({
       return;
     }
 
-    // Attempt to load from IndexedDB first, then audioData, then driveFileUrl, audioUrl
+    // Attempt to load from IndexedDB first, then inline audioData, then Drive/HTTPS URL, then Cloudflare R2, then relative server URL
     let srcUrl: string | null = null;
 
-    if (rec.storageKey || rec.id) {
-      try {
-        const blobData = await getAudioRecordingBlob(rec.storageKey || rec.id);
-        if (blobData) {
-          if (typeof blobData === "string") {
-            srcUrl = ensurePlayableAudioUrl(blobData);
-          } else if (blobData instanceof Blob) {
-            srcUrl = URL.createObjectURL(blobData);
-          }
+    try {
+      const blobData = await findAudioRecordingBlob([
+        rec.storageKey,
+        rec.id,
+        rec.fileName,
+        enquiry.enquiryNo,
+        enquiry.id
+      ]);
+      if (blobData) {
+        if (typeof blobData === "string") {
+          srcUrl = ensurePlayableAudioUrl(blobData);
+        } else if (blobData instanceof Blob) {
+          srcUrl = URL.createObjectURL(blobData);
         }
-      } catch (err) {
-        console.warn("Error fetching audio blob from IndexedDB:", err);
       }
+    } catch (err) {
+      console.warn("Error fetching audio blob from IndexedDB:", err);
     }
 
     if (!srcUrl && rec.audioData) {
       srcUrl = ensurePlayableAudioUrl(rec.audioData);
+    }
+
+    if (!srcUrl && rec.driveFileUrl && /^https?:\/\//i.test(rec.driveFileUrl)) {
+      srcUrl = ensurePlayableAudioUrl(rec.driveFileUrl);
+    }
+
+    if (!srcUrl && rec.audioUrl && /^https?:\/\//i.test(rec.audioUrl)) {
+      srcUrl = ensurePlayableAudioUrl(rec.audioUrl);
+    }
+
+    if (!srcUrl) {
+      try {
+        const creds = loadR2Credentials();
+        const r2Key = rec.fileName || rec.storageKey || rec.id;
+        if (r2Key) {
+          const r2Blob = await getR2AudioBlobDirect(creds, r2Key);
+          if (r2Blob && r2Blob.size > 100) {
+            srcUrl = URL.createObjectURL(r2Blob);
+          }
+        }
+        if (!srcUrl) {
+          const foundR2 = await findR2AudioUrl(creds, enquiry.enquiryNo || enquiry.id, rec.fileName);
+          if (foundR2?.presignedUrl) {
+            srcUrl = foundR2.presignedUrl;
+          }
+        }
+      } catch (r2Err) {
+        console.warn("Cloudflare R2 playback fallback notice:", r2Err);
+      }
     }
 
     if (!srcUrl && rec.driveFileUrl && !rec.driveFileUrl.startsWith("blob:")) {
@@ -233,15 +267,46 @@ export default function VoiceVaultExplorerModal({
     const rec = enquiry.audioRecording;
     if (!rec) return;
 
-    let srcUrl = audioUrls[enquiry.id] || rec.driveFileUrl || rec.audioUrl || rec.audioData || null;
+    let srcUrl = audioUrls[enquiry.id] || rec.audioData || null;
+    if (!srcUrl && rec.driveFileUrl && /^https?:\/\//i.test(rec.driveFileUrl)) srcUrl = rec.driveFileUrl;
+    if (!srcUrl && rec.audioUrl && /^https?:\/\//i.test(rec.audioUrl)) srcUrl = rec.audioUrl;
 
-    if (!srcUrl && rec.storageKey) {
-      const blobData = await getAudioRecordingBlob(rec.storageKey);
+    if (!srcUrl) {
+      const blobData = await findAudioRecordingBlob([
+        rec.storageKey,
+        rec.id,
+        rec.fileName,
+        enquiry.enquiryNo,
+        enquiry.id
+      ]);
       if (blobData instanceof Blob) {
         srcUrl = URL.createObjectURL(blobData);
       } else if (typeof blobData === "string") {
         srcUrl = blobData;
       }
+    }
+
+    if (!srcUrl) {
+      try {
+        const creds = loadR2Credentials();
+        const r2Key = rec.fileName || rec.storageKey || rec.id;
+        if (r2Key) {
+          const r2Blob = await getR2AudioBlobDirect(creds, r2Key);
+          if (r2Blob && r2Blob.size > 100) {
+            srcUrl = URL.createObjectURL(r2Blob);
+          }
+        }
+        if (!srcUrl) {
+          const foundR2 = await findR2AudioUrl(creds, enquiry.enquiryNo || enquiry.id, rec.fileName);
+          if (foundR2?.presignedUrl) {
+            srcUrl = foundR2.presignedUrl;
+          }
+        }
+      } catch {}
+    }
+
+    if (!srcUrl) {
+      srcUrl = rec.driveFileUrl || rec.audioUrl || null;
     }
 
     if (srcUrl) {

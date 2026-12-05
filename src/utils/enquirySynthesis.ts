@@ -337,6 +337,15 @@ export function synthesizeAndMergeEnquiries(
     const alreadyInMerged = merged.some((m) => formMatchesParentEntry(m, entry));
     if (alreadyInMerged) continue;
 
+    // If a sibling parent entry already has a saved surviving child in forms, do not re-synthesize a deleted sibling
+    if (
+      entry.hasSibling &&
+      entry.id &&
+      merged.some((m) => m.sourceParentEntryId && m.sourceParentEntryId === entry.id)
+    ) {
+      continue;
+    }
+
     const rawDate =
       entry.entryDate ||
       (entry.formattedDate ? entry.formattedDate.split(" ")[0] : "") ||

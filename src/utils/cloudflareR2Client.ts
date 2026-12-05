@@ -68,7 +68,9 @@ export function createBrowserR2Client(creds: R2Credentials): S3Client | null {
     credentials: {
       accessKeyId,
       secretAccessKey
-    }
+    },
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED"
   });
 }
 
@@ -224,7 +226,13 @@ export async function uploadToR2Direct(
       ContentType: contentType
     });
 
-    await s3.send(command);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 90000) : null;
+    try {
+      await s3.send(command, controller ? { abortSignal: controller.signal } : undefined);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
     return true;
   } catch (err: any) {
     console.warn(`Direct upload to R2 failed for ${fileName}:`, err?.message || err);

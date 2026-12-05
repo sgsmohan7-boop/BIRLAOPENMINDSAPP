@@ -101,6 +101,7 @@ import {
   isJobInBackgroundAudioQueue,
   BackgroundAudioQueueSnapshot
 } from "./utils/backgroundAudioQueue";
+import { loadR2Credentials, listR2FilesDirect } from "./utils/cloudflareR2Client";
 
 
 export default function App() {
@@ -456,7 +457,7 @@ export default function App() {
   parentSelfEntriesRef.current = parentSelfEntries;
 
   const extractDeletedDocTokens = React.useCallback(
-    (d: { id?: string; enquiryNo?: string; sourceParentEntryId?: string }): string[] => {
+    (d: { id?: string; enquiryNo?: string; sourceParentEntryId?: string; preserveParent?: boolean }): string[] => {
       const tokens: string[] = [];
       const pushTok = (val?: string) => {
         const clean = String(val || "").trim().toLowerCase();
@@ -464,12 +465,14 @@ export default function App() {
       };
       pushTok(d?.id);
       pushTok(d?.enquiryNo);
-      pushTok(d?.sourceParentEntryId);
-      const idStr = String(d?.id || "").trim().toLowerCase();
-      if (idStr.includes("__")) {
-        const suffix = idStr.slice(idStr.indexOf("__") + 2).trim();
-        if (suffix.startsWith("pse-") || suffix.startsWith("onl-")) {
-          pushTok(suffix);
+      if (!d?.preserveParent) {
+        pushTok(d?.sourceParentEntryId);
+        const idStr = String(d?.id || "").trim().toLowerCase();
+        if (idStr.includes("__")) {
+          const suffix = idStr.slice(idStr.indexOf("__") + 2).trim();
+          if (suffix.startsWith("pse-") || suffix.startsWith("onl-")) {
+            pushTok(suffix);
+          }
         }
       }
       return tokens;
@@ -491,9 +494,13 @@ export default function App() {
   }, []);
 
   const isLegacyTestOrGhostItem = (item: Partial<CounsellingEnquiry> | null | undefined): boolean => {
-    if (!item || !item.studentName || !item.studentName.trim()) return true;
+    if (!item) return true;
     const id = String(item.id || "").trim();
     if (/^(TEST_DELETE_CHECK|TEST_DEBUG_|TEST_ENQ_1|TEST-01)/i.test(id)) return true;
+    if (!item.studentName || !item.studentName.trim()) {
+      if ((item as any).audioRecording) return false;
+      return true;
+    }
     // Ignore stale sravan October demo records from local JSON caches
     const cname = String(item.counsellorName || "").trim().toLowerCase();
     if (cname === "sravan" || String(item.counsellorId || "").toUpperCase() === "COUNSELLOR-02") {
@@ -949,7 +956,9 @@ export default function App() {
   const [bgAudioQueueSnap, setBgAudioQueueSnap] = useState<BackgroundAudioQueueSnapshot | null>(null);
   const [bgAudioCompletedBanner, setBgAudioCompletedBanner] = useState<{ enquiryNo: string; studentName?: string } | null>(null);
   const bgAudioCompletedTimerRef = React.useRef<any>(null);
-  const bgAudioRecoverySweepDoneRef = React.useRef<boolean>(false);
+  const sweptAudioKeysRef = React.useRef<Set<string>>(new Set());
+  const r2KeyCacheRef = React.useRef<{ keys: Set<string>; fetchedAt: number } | null>(null);
+  const recoverySweepRunningRef = React.useRef<boolean>(false);
 
   useEffect(() => {
     const unsubQueue = subscribeBackgroundAudioQueue((snap) => {
@@ -975,6 +984,7 @@ export default function App() {
         const targetNoLower = (res.enquiryNo || "").trim().toLowerCase();
         const targetFileLower = (res.fileName || "").trim().toLowerCase();
         const targetRecLower = (res.recordingId || "").trim().toLowerCase();
+        const targetStorageLower = (res.storageKey || "").trim().toLowerCase();
 
         const updatedList = current.map((item) => {
           if (!item || !item.audioRecording) return item;
@@ -983,12 +993,14 @@ export default function App() {
           const itemRecNoLower = (rec.enquiryNo || "").trim().toLowerCase();
           const itemFileLower = (rec.fileName || "").trim().toLowerCase();
           const itemRecIdLower = (rec.id || "").trim().toLowerCase();
+          const itemStorageLower = (rec.storageKey || "").trim().toLowerCase();
 
           const matches =
             (res.enquiryId && item.id === res.enquiryId) ||
             (targetNoLower && targetNoLower !== "enq-pending" && (itemNoLower === targetNoLower || itemRecNoLower === targetNoLower)) ||
             (targetFileLower && itemFileLower === targetFileLower) ||
-            (targetRecLower && (itemRecIdLower === targetRecLower || itemRecIdLower === `${targetRecLower}-sib`));
+            (targetStorageLower && (itemStorageLower === targetStorageLower || itemRecIdLower === targetStorageLower)) ||
+            (targetRecLower && (itemRecIdLower === targetRecLower || itemRecIdLower === `${targetRecLower}-sib` || itemStorageLower === targetRecLower));
 
           if (!matches) return item;
 
@@ -1001,27 +1013,44 @@ export default function App() {
               ? { durationFormatted: formatAudioDuration(safeDur) }
               : {}),
             fileName: rec.fileName || res.fileName,
-            storageKey: rec.storageKey || rec.id || res.recordingId,
+            storageKey: rec.storageKey || res.storageKey || rec.id || res.recordingId,
             ...(res.r2Synced ? { cloudR2Synced: true } : {}),
-            ...(res.serverAudioUrl ? { driveFileUrl: res.serverAudioUrl, audioUrl: res.serverAudioUrl, driveFileId: rec.driveFileId || res.recordingId } : {}),
+            ...(res.serverAudioUrl
+              ? {
+                  audioUrl: res.serverAudioUrl,
+                  driveFileUrl:
+                    typeof rec.driveFileUrl === "string" && /^https?:\/\//i.test(rec.driveFileUrl)
+                      ? rec.driveFileUrl
+                      : res.serverAudioUrl,
+                  driveFileId: rec.driveFileId || res.recordingId
+                }
+              : {}),
             ...(res.driveFileId ? { driveFileId: res.driveFileId } : {}),
             ...(res.driveFileUrl ? { driveFileUrl: res.driveFileUrl } : {}),
             ...(res.driveSyncedAt ? { driveSyncedAt: res.driveSyncedAt } : {}),
-            ...(res.enhancedTranscript ? { meetingTextSummary: res.enhancedTranscript } : {}),
-            queuedBackgroundUpload: false
+            ...(res.enhancedTranscript ? { meetingTextSummary: res.enhancedTranscript } : {})
           };
           delete nextRec.queuedBackgroundUpload;
           delete nextRec.cloudUploadedThisSession;
 
           const updatedItem: CounsellingEnquiry = {
             ...item,
-            audioRecording: nextRec
+            audioRecording: nextRec,
+            updatedAtTimestamp: Date.now()
           };
           changedItems.push(updatedItem);
           return updatedItem;
         });
 
         if (changed) {
+          counsellingEnquiriesRef.current = updatedList;
+          if (cloudFormsRef.current) {
+            const changedMap = new Map(changedItems.map((ci) => [(ci.id || "").toLowerCase(), ci]));
+            cloudFormsRef.current = cloudFormsRef.current.map((cf) => {
+              const hit = changedMap.get((cf.id || "").toLowerCase()) || changedMap.get((cf.enquiryNo || "").toLowerCase());
+              return hit ? { ...cf, audioRecording: hit.audioRecording, updatedAtTimestamp: hit.updatedAtTimestamp } : cf;
+            });
+          }
           saveCounselling(updatedList);
           changedItems.forEach((updatedItem) => {
             if (isFirebaseConfigured()) {
@@ -1051,39 +1080,78 @@ export default function App() {
     };
   }, []);
 
-  // Startup Recovery Sweep: Resume any local IndexedDB recordings that never finished syncing to Cloud R2 (e.g. closed laptop too early)
+  // Full Recovery Sweep: Scan all local enquiries (including joint siblings and >25th records), reconcile against R2 once per session, and auto-upload trapped IndexedDB blobs
   useEffect(() => {
-    if (!isLoggedIn || isParentKioskMode || bgAudioRecoverySweepDoneRef.current) return;
+    if (!isLoggedIn || isParentKioskMode) return;
     if (!counsellingEnquiries || counsellingEnquiries.length === 0) return;
-    bgAudioRecoverySweepDoneRef.current = true;
 
     const timer = setTimeout(async () => {
+      if (recoverySweepRunningRef.current) return;
+      recoverySweepRunningRef.current = true;
       try {
-        const candidates = counsellingEnquiries
-          .slice(0, 25)
-          .filter((item) => {
-            const rec: any = item?.audioRecording;
-            if (!rec) return false;
-            if (rec.isJointSiblingSession) return false;
-            const hasHttpUrl = typeof rec.driveFileUrl === "string" && rec.driveFileUrl.startsWith("http");
-            if (rec.cloudR2Synced || hasHttpUrl) return false;
-            const key = rec.fileName || item.enquiryNo || item.id || "";
-            if (!key || isJobInBackgroundAudioQueue(key)) return false;
-            return true;
-          });
+        const candidates = (counsellingEnquiriesRef.current || counsellingEnquiries).filter((item) => {
+          const rec: any = item?.audioRecording;
+          if (!rec) return false;
+          const hasExternalHttpUrl = typeof rec.driveFileUrl === "string" && /^https?:\/\//i.test(rec.driveFileUrl);
+          if (rec.cloudR2Synced || hasExternalHttpUrl) return false;
+          const dedupKey = (rec.fileName || rec.storageKey || item.enquiryNo || item.id || "").trim().toLowerCase();
+          if (!dedupKey || sweptAudioKeysRef.current.has(dedupKey) || isJobInBackgroundAudioQueue(dedupKey)) return false;
+          return true;
+        });
+
+        if (candidates.length === 0) return;
+
+        // Fetch R2 key index at most once every 5 minutes so already-uploaded legacy records aren't re-uploaded
+        let r2Keys: Set<string> | null = null;
+        if (r2KeyCacheRef.current && Date.now() - r2KeyCacheRef.current.fetchedAt < 5 * 60 * 1000) {
+          r2Keys = r2KeyCacheRef.current.keys;
+        } else {
+          try {
+            const files = await listR2FilesDirect(loadR2Credentials());
+            if (Array.isArray(files) && files.length > 0) {
+              const keys = new Set<string>();
+              files.forEach((f: any) => {
+                const k = String(f?.key || f?.name || "").trim().toLowerCase();
+                if (k) keys.add(k);
+              });
+              r2KeyCacheRef.current = { keys, fetchedAt: Date.now() };
+              r2Keys = keys;
+            }
+          } catch {}
+        }
+
+        const alreadySyncedKeysToHeal = new Set<string>();
 
         for (const item of candidates) {
           const rec: any = item.audioRecording!;
+          const dedupKey = (rec.fileName || rec.storageKey || item.enquiryNo || item.id || "").trim().toLowerCase();
+          const fileName = rec.fileName || `${item.enquiryNo || item.id}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`;
+          const fileNameLower = fileName.trim().toLowerCase();
+          const storageKeyLower = (rec.storageKey || "").trim().toLowerCase();
+          const recIdLower = (rec.id || "").trim().toLowerCase();
+
+          sweptAudioKeysRef.current.add(dedupKey);
+
+          if (r2Keys && (r2Keys.has(fileNameLower) || (storageKeyLower && r2Keys.has(storageKeyLower)) || (recIdLower && r2Keys.has(recIdLower)))) {
+            alreadySyncedKeysToHeal.add(fileNameLower);
+            continue;
+          }
+
+          if (isJobInBackgroundAudioQueue(fileName) || (rec.storageKey && isJobInBackgroundAudioQueue(rec.storageKey))) {
+            continue;
+          }
+
           const localBlob = await findAudioRecordingBlob([
             rec.storageKey,
             rec.id,
             rec.fileName,
             item.enquiryNo,
             item.id,
-            item.enquiryNo ? `audio-${item.enquiryNo.trim()}` : undefined
+            item.enquiryNo ? `audio-${item.enquiryNo.trim()}` : undefined,
+            item.studentName ? `audio-${item.studentName.toLowerCase().replace(/\s+/g, "_")}` : undefined
           ]);
+
           if (localBlob instanceof Blob && localBlob.size > 500) {
-            const fileName = rec.fileName || `${item.enquiryNo || item.id}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`;
             enqueueBackgroundAudioUpload({
               enquiryId: item.id,
               enquiryNo: item.enquiryNo || item.id,
@@ -1103,10 +1171,64 @@ export default function App() {
               runServerTranscribe: false,
               blob: localBlob
             });
+          } else if (typeof rec.audioData === "string" && rec.audioData.length > 50) {
+            enqueueBackgroundAudioUpload({
+              enquiryId: item.id,
+              enquiryNo: item.enquiryNo || item.id,
+              recordingId: rec.id || fileName,
+              storageKey: rec.storageKey || rec.id || fileName,
+              fileName,
+              mimeType: rec.mimeType || "audio/webm",
+              durationSeconds: sanitizeAudioDuration(rec.durationSeconds, 10),
+              fileSizeBytes: rec.fileSizeBytes,
+              studentName: item.studentName,
+              counsellorId: item.counsellorId,
+              counsellorName: item.counsellorName,
+              applyingForClass: item.applyingForClass,
+              parentLanguage: rec.parentLanguage,
+              meetingTextSummary: rec.meetingTextSummary,
+              audioSource: rec.audioSource || "Hardware Microphone",
+              runServerTranscribe: false,
+              fallbackBase64Data: rec.audioData
+            });
           }
         }
+
+        if (alreadySyncedKeysToHeal.size > 0) {
+          setCounsellingEnquiries((current) => {
+            let changed = false;
+            const healedItems: CounsellingEnquiry[] = [];
+            const next = current.map((it) => {
+              const r: any = it?.audioRecording;
+              if (!r || r.cloudR2Synced) return it;
+              const fLower = (r.fileName || `${it.enquiryNo || it.id}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`).trim().toLowerCase();
+              if (!alreadySyncedKeysToHeal.has(fLower)) return it;
+              changed = true;
+              const healed: CounsellingEnquiry = {
+                ...it,
+                audioRecording: { ...r, cloudR2Synced: true }
+              };
+              healedItems.push(healed);
+              return healed;
+            });
+            if (changed) {
+              counsellingEnquiriesRef.current = next;
+              saveCounselling(next);
+              healedItems.forEach((h) => {
+                if (isFirebaseConfigured()) {
+                  const targetDocId = (h.enquiryNo || h.id || `ENQ-${Date.now()}`).trim();
+                  saveDocument("counselling_forms", targetDocId, prepareEnquiryForFirestore(h)).catch(() => {});
+                }
+              });
+            }
+            return changed ? next : current;
+          });
+        }
       } catch {}
-    }, 3500);
+      finally {
+        recoverySweepRunningRef.current = false;
+      }
+    }, 2500);
 
     return () => clearTimeout(timer);
   }, [isLoggedIn, isParentKioskMode, counsellingEnquiries]);
@@ -1718,10 +1840,29 @@ export default function App() {
       (enquiry.audioRecording as any)?.cloudUploadedThisSession ||
       (enquiry.audioRecording as any)?.queuedBackgroundUpload
     );
+    const existingStateMatch = (counsellingEnquiriesRef.current || knownPool).find((e) =>
+      e &&
+      (e.id === (resolvedNo || enquiry.id) ||
+        (resolvedNo && e.enquiryNo && e.enquiryNo.toLowerCase() === resolvedNo.toLowerCase()))
+    );
     const sanitizedAudioRec = enquiry.audioRecording ? (() => {
       const copy: any = { ...enquiry.audioRecording };
       delete copy.cloudUploadedThisSession;
       delete copy.queuedBackgroundUpload;
+      const existingRec: any = existingStateMatch?.audioRecording;
+      if (existingRec) {
+        const sameAudio =
+          (copy.fileName && existingRec.fileName && copy.fileName.toLowerCase() === existingRec.fileName.toLowerCase()) ||
+          (copy.storageKey && existingRec.storageKey && copy.storageKey.toLowerCase() === existingRec.storageKey.toLowerCase()) ||
+          (copy.id && existingRec.id && copy.id.toLowerCase() === existingRec.id.toLowerCase());
+        if (sameAudio) {
+          if (existingRec.cloudR2Synced && !copy.cloudR2Synced) copy.cloudR2Synced = true;
+          if (existingRec.audioUrl && !copy.audioUrl) copy.audioUrl = existingRec.audioUrl;
+          if (existingRec.driveFileUrl && !copy.driveFileUrl) copy.driveFileUrl = existingRec.driveFileUrl;
+          if (existingRec.driveFileId && !copy.driveFileId) copy.driveFileId = existingRec.driveFileId;
+          if (existingRec.driveSyncedAt && !copy.driveSyncedAt) copy.driveSyncedAt = existingRec.driveSyncedAt;
+        }
+      }
       const safeDur = sanitizeAudioDuration(copy.durationSeconds, 0);
       copy.durationSeconds = safeDur;
       if (safeDur > 0 && (!copy.durationFormatted || copy.durationFormatted === "00:00")) {
@@ -1792,8 +1933,27 @@ export default function App() {
       });
       let nextList: CounsellingEnquiry[];
       if (idx >= 0) {
+        const existingRec: any = prev[idx]?.audioRecording;
+        const incomingRec: any = cleanEnquiry.audioRecording;
+        let mergedAudio = incomingRec;
+        if (existingRec && incomingRec) {
+          const sameAudio =
+            (incomingRec.fileName && existingRec.fileName && incomingRec.fileName.toLowerCase() === existingRec.fileName.toLowerCase()) ||
+            (incomingRec.storageKey && existingRec.storageKey && incomingRec.storageKey.toLowerCase() === existingRec.storageKey.toLowerCase()) ||
+            (incomingRec.id && existingRec.id && incomingRec.id.toLowerCase() === existingRec.id.toLowerCase());
+          if (sameAudio) {
+            mergedAudio = {
+              ...incomingRec,
+              cloudR2Synced: Boolean(incomingRec.cloudR2Synced || existingRec.cloudR2Synced),
+              audioUrl: incomingRec.audioUrl || existingRec.audioUrl,
+              driveFileUrl: incomingRec.driveFileUrl || existingRec.driveFileUrl,
+              driveFileId: incomingRec.driveFileId || existingRec.driveFileId,
+              driveSyncedAt: incomingRec.driveSyncedAt || existingRec.driveSyncedAt
+            };
+          }
+        }
         nextList = [...prev];
-        nextList[idx] = cleanEnquiry;
+        nextList[idx] = mergedAudio ? { ...cleanEnquiry, audioRecording: mergedAudio } : cleanEnquiry;
       } else {
         nextList = [cleanEnquiry, ...prev];
       }
@@ -1813,6 +1973,7 @@ export default function App() {
             audioRecording: {
               ...cleanEnquiry.audioRecording,
               id: `${cleanEnquiry.audioRecording.id || nextList[sibIdx].id || nextList[sibIdx].enquiryNo}-SIB`,
+              storageKey: cleanEnquiry.audioRecording.storageKey || cleanEnquiry.audioRecording.id,
               enquiryNo: nextList[sibIdx].enquiryNo || nextList[sibIdx].id,
               studentName: nextList[sibIdx].studentName,
               isJointSiblingSession: true,
@@ -1824,6 +1985,7 @@ export default function App() {
         }
       }
 
+      counsellingEnquiriesRef.current = nextList;
       saveCounselling(nextList);
       return nextList;
     });
@@ -1831,17 +1993,17 @@ export default function App() {
     // 2. Save to Firestore
     saveToFirestore(cleanEnquiry);
 
-    // 3. Background Cloud R2 / Server Audio Upload (only if AudioMeetingRecorder hasn't already queued or uploaded it)
+    // 3. Background Cloud R2 / Server Audio Upload (deduplicated by fileName/storageKey so joint siblings upload once without getting skipped)
     const recMeta: any = cleanEnquiry.audioRecording;
+    const queueLookupKey = recMeta?.fileName || recMeta?.storageKey || cleanEnquiry.enquiryNo || cleanEnquiry.id;
     if (
       !alreadyQueuedOrUploadedByRecorder &&
       recMeta &&
-      !recMeta.isJointSiblingSession &&
       !recMeta.cloudR2Synced &&
-      !isJobInBackgroundAudioQueue(recMeta.fileName || cleanEnquiry.enquiryNo || cleanEnquiry.id) &&
+      !isJobInBackgroundAudioQueue(queueLookupKey) &&
       ((recMeta.audioData && recMeta.audioData.length > 50) || recMeta.storageKey || recMeta.fileName)
     ) {
-      const r2FileName = recMeta.fileName || `${cleanEnquiry.enquiryNo || "ENQ"}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`;
+      const r2FileName = recMeta.fileName || `${cleanEnquiry.enquiryNo || cleanEnquiry.id || "ENQ"}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`;
       enqueueBackgroundAudioUpload({
         enquiryId: cleanEnquiry.id,
         enquiryNo: cleanEnquiry.enquiryNo || cleanEnquiry.id,
@@ -1896,6 +2058,20 @@ export default function App() {
     const tombstoneTokens = new Set<string>();
     const expiry = Date.now() + 60000;
 
+    type ResolvedDeleteItem = {
+      rawId: string;
+      rawIdLower: string;
+      target: CounsellingEnquiry | undefined;
+      effectiveId: string;
+      effectiveIdLower: string;
+      isCollisionSuffixed: boolean;
+      effectiveNo: string;
+      effectiveNoLower: string;
+    };
+
+    const resolvedItems: ResolvedDeleteItem[] = [];
+
+    // Pass 1: Resolve exact target records & IDs first before touching any shared parent_self_entries
     rawIds.forEach((rawIdInput) => {
       const rawId = String(rawIdInput || "").trim();
       if (!rawId) return;
@@ -1922,24 +2098,65 @@ export default function App() {
         tombstoneTokens.add(effectiveNoLower);
       }
 
-      // Resolve any linked parent_self_entries record (via sourceParentEntryId, __PSE suffix, or exact same student match)
-      const matchedParentIds = new Set<string>();
+      resolvedItems.push({
+        rawId,
+        rawIdLower,
+        target,
+        effectiveId,
+        effectiveIdLower,
+        isCollisionSuffixed,
+        effectiveNo,
+        effectiveNoLower
+      });
+    });
+
+    // Check which enquiries remain alive after deleting ONLY the requested targets (protects surviving sibling)
+    const isExplicitlyRemovedEnquiry = (e?: CounsellingEnquiry | null): boolean => {
+      if (!e) return true;
+      const eIdLower = (e.id || "").trim().toLowerCase();
+      const eNoLower = (e.enquiryNo || "").trim().toLowerCase();
+      if (eIdLower && exactRemoveIdsLower.has(eIdLower)) return true;
+      if (eNoLower && !eIdLower.includes("__") && primaryRemoveNosLower.has(eNoLower)) return true;
+      return false;
+    };
+
+    const survivingEnquiries = [
+      ...currentList,
+      ...(cloudFormsRef.current || [])
+    ].filter((e) => e && !isExplicitlyRemovedEnquiry(e));
+
+    const activeParentIdsNeededBySurvivors = new Set<string>(
+      survivingEnquiries
+        .map((e) => (e.sourceParentEntryId || "").trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    // Pass 2: Handle linked parent_self_entries & Firestore/server persistence safely
+    resolvedItems.forEach(({
+      rawId,
+      rawIdLower,
+      target,
+      effectiveId,
+      effectiveIdLower,
+      isCollisionSuffixed,
+      effectiveNoLower
+    }) => {
+      const candidateParentIds = new Set<string>();
       if (target?.sourceParentEntryId) {
-        matchedParentIds.add(target.sourceParentEntryId.trim());
+        candidateParentIds.add(target.sourceParentEntryId.trim());
       }
       if (effectiveId.includes("__")) {
         const suffix = effectiveId.slice(effectiveId.indexOf("__") + 2).trim();
         if (/^(pse|onl)-/i.test(suffix)) {
-          // Strip optional collision guard suffix (_2, _3...) if appended after a PSE timestamp id
           const cleanSuffix = suffix.replace(/_(\d{1,2})$/, "");
-          matchedParentIds.add(cleanSuffix);
+          candidateParentIds.add(cleanSuffix);
         }
       }
       currentParents.forEach((p) => {
         if (!p || !p.id) return;
         const pIdLower = p.id.trim().toLowerCase();
-        if (matchedParentIds.has(p.id) || pIdLower === rawIdLower || pIdLower === effectiveIdLower) {
-          matchedParentIds.add(p.id);
+        if (candidateParentIds.has(p.id) || pIdLower === rawIdLower || pIdLower === effectiveIdLower) {
+          candidateParentIds.add(p.id);
           return;
         }
         if (
@@ -1949,7 +2166,7 @@ export default function App() {
           p.completedEnquiryNo.trim().toLowerCase() === effectiveNoLower &&
           (!target || isSameStudentRecord(target, p))
         ) {
-          matchedParentIds.add(p.id);
+          candidateParentIds.add(p.id);
           return;
         }
         if (
@@ -1959,9 +2176,20 @@ export default function App() {
           (p.studentName || "").trim().toLowerCase() === (target.studentName || "").trim().toLowerCase() &&
           isSameStudentRecord(target, p)
         ) {
-          matchedParentIds.add(p.id);
+          candidateParentIds.add(p.id);
         }
       });
+
+      // Only remove parent_self_entries if NO surviving sibling still shares that parent entry ID
+      const hasSharedParentSurvivor = Array.from(candidateParentIds).some((pid) =>
+        activeParentIdsNeededBySurvivors.has(pid.trim().toLowerCase())
+      );
+
+      const matchedParentIds = new Set<string>(
+        Array.from(candidateParentIds).filter(
+          (pid) => !activeParentIdsNeededBySurvivors.has(pid.trim().toLowerCase())
+        )
+      );
 
       matchedParentIds.forEach((pid) => {
         parentIdsToRemoveLower.add(pid.toLowerCase());
@@ -1971,11 +2199,12 @@ export default function App() {
       const firstParentId = Array.from(matchedParentIds)[0];
       unmarkEnquiryUnsynced(rawId, target?.id, isCollisionSuffixed ? undefined : target?.enquiryNo, firstParentId);
 
-      // Persist deletion to Express server
+      // Persist deletion to Express server (tell server whether a surviving sibling still needs shared parent/audio)
       try {
-        fetch(`/api/counselling/${encodeURIComponent(effectiveId)}?collision=${isCollisionSuffixed ? "1" : "0"}`, {
-          method: "DELETE"
-        }).catch(() => {});
+        fetch(
+          `/api/counselling/${encodeURIComponent(effectiveId)}?collision=${isCollisionSuffixed ? "1" : "0"}&preserveParent=${hasSharedParentSurvivor ? "1" : "0"}`,
+          { method: "DELETE" }
+        ).catch(() => {});
       } catch (_) {}
 
       matchedParentIds.forEach((pid) => {
@@ -2011,6 +2240,9 @@ export default function App() {
           id: delDocId,
           deletedAt: Date.now()
         };
+        if (hasSharedParentSurvivor) {
+          delPayload.preserveParent = true;
+        }
         if (!isCollisionSuffixed && effectiveNoLower) {
           delPayload.enquiryNo = effectiveNoLower;
         }
@@ -2042,9 +2274,13 @@ export default function App() {
       cloudFormsRef.current = filterEnquiryList(cloudFormsRef.current);
     }
 
-    const nextEnquiries = filterEnquiryList(currentList);
-    saveCounselling(nextEnquiries);
-    setCounsellingEnquiries(nextEnquiries);
+    setCounsellingEnquiries((prev) => {
+      const base = prev && prev.length > 0 ? prev : loadCounselling();
+      const nextEnquiries = filterEnquiryList(base);
+      counsellingEnquiriesRef.current = nextEnquiries;
+      saveCounselling(nextEnquiries);
+      return nextEnquiries;
+    });
 
     if (parentIdsToRemoveLower.size > 0) {
       if (cloudParentsRef.current) {

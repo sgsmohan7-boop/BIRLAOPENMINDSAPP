@@ -3294,6 +3294,7 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
     try {
       const targetId = String(req.params.id || "").trim().toLowerCase();
       const isCollision = req.query.collision === "1" || targetId.includes("__");
+      const preserveParentQuery = req.query.preserveParent === "1";
       let current = readCounsellingData();
       let deleted = readDeletedEnquiries();
       const deletedLowerSet = new Set(deleted.map(d => String(d || "").trim().toLowerCase()));
@@ -3305,6 +3306,14 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
         }
       };
 
+      const nextList = current.filter(e => {
+        const eId = (e.id || "").trim().toLowerCase();
+        const eNo = (e.enquiryNo || "").trim().toLowerCase();
+        if (eId === targetId) return false;
+        if (!isCollision && !eId.includes("__") && eNo === targetId) return false;
+        return true;
+      });
+
       if (targetId) {
         pushDeletedToken(targetId);
         const target =
@@ -3315,34 +3324,47 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
           if (!isCollision && !(target.id || "").includes("__")) {
             pushDeletedToken(target.enquiryNo);
           }
-          if (target.sourceParentEntryId) {
+
+          // Never tombstone sourceParentEntryId if another surviving sibling enquiry still shares it
+          const targetSrcLower = (target.sourceParentEntryId || "").trim().toLowerCase();
+          const parentStillUsedBySurvivor = preserveParentQuery || Boolean(
+            targetSrcLower &&
+            nextList.some(e => (e.sourceParentEntryId || "").trim().toLowerCase() === targetSrcLower)
+          );
+          if (target.sourceParentEntryId && !parentStillUsedBySurvivor) {
             pushDeletedToken(target.sourceParentEntryId);
           }
+
+          // Never delete local disk or Cloudflare R2 audio if a surviving sibling enquiry still references it
           if (target.audioRecording?.fileName) {
             const fname = target.audioRecording.fileName;
-            const fpath = path.join(AUDIOS_DIR, fname);
-            const txtpath = path.join(AUDIOS_DIR, `${fname}.txt`);
-            if (fs.existsSync(fpath)) {
-              try { fs.unlinkSync(fpath); } catch {}
-            }
-            if (fs.existsSync(txtpath)) {
-              try { fs.unlinkSync(txtpath); } catch {}
-            }
-            deleteFromR2(fname, target.enquiryNo, target.id).catch(err => {
-              console.warn("Async R2 delete error in DELETE enquiry:", err);
+            const fStorageKey = target.audioRecording.storageKey;
+            const audioStillUsedBySurvivor = nextList.some(e => {
+              const rec = e.audioRecording;
+              if (!rec) return false;
+              if (fname && (rec.fileName === fname || rec.audioUrl?.includes(fname) || rec.driveFileUrl?.includes(fname))) return true;
+              if (fStorageKey && rec.storageKey === fStorageKey) return true;
+              return false;
             });
+
+            if (!audioStillUsedBySurvivor) {
+              const fpath = path.join(AUDIOS_DIR, fname);
+              const txtpath = path.join(AUDIOS_DIR, `${fname}.txt`);
+              if (fs.existsSync(fpath)) {
+                try { fs.unlinkSync(fpath); } catch {}
+              }
+              if (fs.existsSync(txtpath)) {
+                try { fs.unlinkSync(txtpath); } catch {}
+              }
+              deleteFromR2(fname, target.enquiryNo, target.id).catch(err => {
+                console.warn("Async R2 delete error in DELETE enquiry:", err);
+              });
+            }
           }
         }
         writeDeletedEnquiries(deleted);
       }
 
-      const nextList = current.filter(e => {
-        const eId = (e.id || "").trim().toLowerCase();
-        const eNo = (e.enquiryNo || "").trim().toLowerCase();
-        if (eId === targetId) return false;
-        if (!isCollision && !eId.includes("__") && eNo === targetId) return false;
-        return true;
-      });
       writeCounsellingData(nextList);
 
       return res.json({ success: true, deletedId: targetId, deletedIds: deleted });
@@ -3363,17 +3385,29 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
         if (rec) {
           if (rec.fileName) {
             const fname = rec.fileName;
-            const fpath = path.join(AUDIOS_DIR, fname);
-            const txtpath = path.join(AUDIOS_DIR, `${fname}.txt`);
-            if (fs.existsSync(fpath)) {
-              try { fs.unlinkSync(fpath); } catch {}
-            }
-            if (fs.existsSync(txtpath)) {
-              try { fs.unlinkSync(txtpath); } catch {}
-            }
-            deleteFromR2(fname, current[idx].enquiryNo, current[idx].id).catch(err => {
-              console.warn("Async R2 delete error in DELETE audio:", err);
+            const fStorageKey = rec.storageKey;
+            const audioStillUsedBySibling = current.some((e, i) => {
+              if (i === idx) return false;
+              const otherRec = e.audioRecording;
+              if (!otherRec) return false;
+              if (fname && (otherRec.fileName === fname || otherRec.audioUrl?.includes(fname) || otherRec.driveFileUrl?.includes(fname))) return true;
+              if (fStorageKey && otherRec.storageKey === fStorageKey) return true;
+              return false;
             });
+
+            if (!audioStillUsedBySibling) {
+              const fpath = path.join(AUDIOS_DIR, fname);
+              const txtpath = path.join(AUDIOS_DIR, `${fname}.txt`);
+              if (fs.existsSync(fpath)) {
+                try { fs.unlinkSync(fpath); } catch {}
+              }
+              if (fs.existsSync(txtpath)) {
+                try { fs.unlinkSync(txtpath); } catch {}
+              }
+              deleteFromR2(fname, current[idx].enquiryNo, current[idx].id).catch(err => {
+                console.warn("Async R2 delete error in DELETE audio:", err);
+              });
+            }
           }
           delete current[idx].audioRecording;
           current[idx].removeAudio = true;
@@ -3387,20 +3421,221 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
     }
   });
 
+  // Shared helper for both /api/upload-audio-raw (binary) and /api/upload-audio (JSON base64)
+  async function saveUploadedAudioBuffer(params: {
+    buffer: Buffer;
+    enquiryNo?: string;
+    id?: string;
+    storageKey?: string;
+    filename?: string;
+    mimeType?: string;
+    meetingTextSummary?: string;
+    durationSeconds?: number;
+    counsellorId?: string;
+    counsellorName?: string;
+    studentName?: string;
+  }) {
+    const {
+      buffer,
+      enquiryNo,
+      id,
+      storageKey,
+      filename,
+      mimeType = "audio/webm",
+      meetingTextSummary,
+      durationSeconds,
+      counsellorId,
+      counsellorName,
+      studentName
+    } = params;
+
+    const fileExt = mimeType.includes("mp3") ? "mp3" : mimeType.includes("wav") ? "wav" : "webm";
+    const rawName = filename || `AUDIO-${enquiryNo || id || Date.now()}.${fileExt}`;
+    const name = path.basename(String(rawName));
+    const safePath = path.join(AUDIOS_DIR, name);
+
+    if (!fs.existsSync(AUDIOS_DIR)) fs.mkdirSync(AUDIOS_DIR, { recursive: true });
+    fs.writeFileSync(safePath, buffer);
+    const audioUrl = `/api/audios/${name}`;
+
+    // Upload to Cloudflare R2 bucket synchronously (with graceful fallback) so caller gets true sync state
+    let r2Synced = false;
+    try {
+      r2Synced = await uploadToR2(name, buffer, mimeType || "audio/webm");
+    } catch (err) {
+      console.warn("R2 upload notice in audio upload:", err);
+    }
+
+    let textUrl = "";
+    if (meetingTextSummary && typeof meetingTextSummary === "string") {
+      const textFileName = `${name}.txt`;
+      const textPath = path.join(AUDIOS_DIR, textFileName);
+      fs.writeFileSync(textPath, meetingTextSummary, "utf-8");
+      textUrl = `/api/audios/${textFileName}`;
+    }
+
+    const numericDur = Number(durationSeconds);
+    const safeDurationSeconds =
+      typeof numericDur === "number" && isFinite(numericDur) && !isNaN(numericDur) && numericDur > 0
+        ? Math.round(numericDur)
+        : Math.max(10, Math.round(buffer.length / 3000));
+
+    // Automatically attach this recording to matching enquiry (and any linked sibling sharing the fileName) in counselling.json
+    let current = readCounsellingData();
+    const targetNoLower = enquiryNo ? String(enquiryNo).trim().toLowerCase() : "";
+    const targetIdLower = id ? String(id).trim().toLowerCase() : "";
+    const targetNameLower = name.toLowerCase();
+
+    const matchedIndices: number[] = [];
+    current.forEach((e, idx) => {
+      if (!e) return;
+      const eNoL = (e.enquiryNo || "").trim().toLowerCase();
+      const eIdL = (e.id || "").trim().toLowerCase();
+      const eFileL = (e.audioRecording?.fileName || "").trim().toLowerCase();
+      if (
+        (targetNoLower && targetNoLower !== "enq-pending" && eNoL === targetNoLower) ||
+        (targetIdLower && (eIdL === targetIdLower || (e.audioRecording?.id || "").trim().toLowerCase() === targetIdLower)) ||
+        (eFileL && eFileL === targetNameLower)
+      ) {
+        matchedIndices.push(idx);
+      }
+    });
+
+    if (matchedIndices.length > 0) {
+      matchedIndices.forEach((targetIdx) => {
+        const existingRec: any = current[targetIdx].audioRecording || {};
+        delete current[targetIdx].removeAudio;
+        current[targetIdx].audioRecording = {
+          ...existingRec,
+          id: existingRec.id || id || `AUDIO-${enquiryNo || Date.now()}`,
+          storageKey: existingRec.storageKey || storageKey || existingRec.id || id || name,
+          fileName: name,
+          audioUrl,
+          driveFileUrl: existingRec.driveFileUrl && existingRec.driveFileUrl.startsWith("http") ? existingRec.driveFileUrl : audioUrl,
+          driveFileId: existingRec.driveFileId || id || enquiryNo,
+          cloudR2Synced: Boolean(r2Synced || existingRec.cloudR2Synced),
+          meetingTextSummary: meetingTextSummary || existingRec.meetingTextSummary || "",
+          durationSeconds: safeDurationSeconds,
+          fileSizeBytes: buffer.length,
+          mimeType: mimeType || "audio/webm",
+          recordedAt: existingRec.recordedAt || (new Date().toLocaleDateString() + " " + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
+          counsellorId: counsellorId || current[targetIdx].counsellorId || "COUNSELLOR-01",
+          counsellorName: counsellorName || current[targetIdx].counsellorName || "Counsellor",
+          enquiryNo: current[targetIdx].enquiryNo || enquiryNo,
+          studentName: current[targetIdx].studentName || studentName || "Student Enquiry"
+        };
+      });
+      writeCounsellingData(current);
+    } else if (enquiryNo && String(enquiryNo) !== "ENQ-PENDING") {
+      current.unshift({
+        id: id || `${enquiryNo}_${Date.now()}`,
+        enquiryNo: enquiryNo,
+        studentName: studentName || "Student Enquiry",
+        counsellorId: counsellorId || "COUNSELLOR-01",
+        counsellorName: counsellorName || "Admissions Counsellor",
+        admissionStatus: "Interested",
+        date: new Date().toISOString().slice(0, 10),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        audioRecording: {
+          id: id || `AUDIO-${enquiryNo || Date.now()}`,
+          storageKey: storageKey || id || name,
+          fileName: name,
+          audioUrl,
+          driveFileUrl: audioUrl,
+          driveFileId: id || enquiryNo,
+          cloudR2Synced: r2Synced,
+          meetingTextSummary: meetingTextSummary || "",
+          durationSeconds: safeDurationSeconds,
+          fileSizeBytes: buffer.length,
+          mimeType: mimeType || "audio/webm",
+          recordedAt: new Date().toLocaleDateString() + " " + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          counsellorId: counsellorId || "COUNSELLOR-01",
+          counsellorName: counsellorName || "Admissions Counsellor",
+          enquiryNo: enquiryNo,
+          studentName: studentName || "Student Enquiry"
+        }
+      });
+      writeCounsellingData(current);
+    }
+
+    let nvrRotationResult = { prunedCount: 0, freedBytes: 0 };
+    try {
+      nvrRotationResult = performNvrFifoRotation(false);
+    } catch (nvrErr) {
+      console.warn("NVR auto-rotation background check notice:", nvrErr);
+    }
+
+    return {
+      success: true,
+      audioUrl,
+      textUrl,
+      filename: name,
+      bytes: buffer.length,
+      r2Synced,
+      durationSeconds: safeDurationSeconds,
+      nvrPrunedCount: nvrRotationResult.prunedCount,
+      nvrFreedBytes: nvrRotationResult.freedBytes
+    };
+  }
+
+  // POST /api/upload-audio-raw (Binary upload without base64 bloat — fits Cloud Run 32MB request cap cleanly)
+  app.post(
+    "/api/upload-audio-raw",
+    express.raw({ type: ["application/octet-stream", "audio/*", "video/webm"], limit: "200mb" }),
+    async (req, res) => {
+      try {
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+        if (!buffer || buffer.length === 0) {
+          return res.status(400).json({ success: false, error: "No audio binary payload provided." });
+        }
+        let meta: any = {};
+        const rawHeader = req.headers["x-audio-meta"];
+        if (typeof rawHeader === "string" && rawHeader.trim()) {
+          try {
+            meta = JSON.parse(decodeURIComponent(rawHeader));
+          } catch {
+            try {
+              meta = JSON.parse(Buffer.from(rawHeader, "base64").toString("utf-8"));
+            } catch {}
+          }
+        }
+        const result = await saveUploadedAudioBuffer({
+          buffer,
+          enquiryNo: meta.enquiryNo,
+          id: meta.id,
+          storageKey: meta.storageKey,
+          filename: meta.filename,
+          mimeType: meta.mimeType || (typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "audio/webm"),
+          meetingTextSummary: meta.meetingTextSummary,
+          durationSeconds: meta.durationSeconds,
+          counsellorId: meta.counsellorId,
+          counsellorName: meta.counsellorName,
+          studentName: meta.studentName
+        });
+        return res.json(result);
+      } catch (err: any) {
+        console.error("Raw binary audio upload error:", err);
+        return res.status(500).json({ success: false, error: err?.message });
+      }
+    }
+  );
+
   // POST /api/upload-audio (Upload large audio files up to 150MB+ / 2-3 hours + text transcript)
   app.post("/api/upload-audio", express.json({ limit: "200mb" }), async (req, res) => {
     try {
-      const { 
-        enquiryNo, 
-        id, 
-        audioBase64, 
-        filename, 
-        mimeType = "audio/webm", 
+      const {
+        enquiryNo,
+        id,
+        storageKey,
+        audioBase64,
+        filename,
+        mimeType = "audio/webm",
         meetingTextSummary,
         durationSeconds,
         counsellorId,
         counsellorName,
-        studentName 
+        studentName
       } = req.body;
 
       if (!audioBase64) {
@@ -3409,114 +3644,20 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
 
       const cleanBase64 = audioBase64.includes(",") ? audioBase64.split(",")[1] : audioBase64;
       const buffer = Buffer.from(cleanBase64, "base64");
-
-      const fileExt = mimeType.includes("mp3") ? "mp3" : mimeType.includes("wav") ? "wav" : "webm";
-      const rawName = filename || `AUDIO-${enquiryNo || id || Date.now()}.${fileExt}`;
-      const name = path.basename(String(rawName));
-      const safePath = path.join(AUDIOS_DIR, name);
-
-      if (!fs.existsSync(AUDIOS_DIR)) fs.mkdirSync(AUDIOS_DIR, { recursive: true });
-      fs.writeFileSync(safePath, buffer);
-      const audioUrl = `/api/audios/${name}`;
-
-      // Upload to Cloudflare R2 bucket synchronously (with graceful fallback) so caller gets true sync state
-      let r2Synced = false;
-      try {
-        r2Synced = await uploadToR2(name, buffer, mimeType || "audio/webm");
-      } catch (err) {
-        console.warn("R2 upload notice in /api/upload-audio:", err);
-      }
-
-      let textUrl = "";
-      if (meetingTextSummary && typeof meetingTextSummary === "string") {
-        const textFileName = `${name}.txt`;
-        const textPath = path.join(AUDIOS_DIR, textFileName);
-        fs.writeFileSync(textPath, meetingTextSummary, "utf-8");
-        textUrl = `/api/audios/${textFileName}`;
-      }
-
-      const numericDur = Number(durationSeconds);
-      const safeDurationSeconds =
-        typeof numericDur === "number" && isFinite(numericDur) && !isNaN(numericDur) && numericDur > 0
-          ? Math.round(numericDur)
-          : Math.max(10, Math.round(buffer.length / 3000));
-
-      // Automatically attach this recording to matching enquiry in counselling.json
-      let current = readCounsellingData();
-      const targetIdx = current.findIndex(e => 
-        (enquiryNo && e.enquiryNo && e.enquiryNo.toLowerCase() === String(enquiryNo).toLowerCase()) ||
-        (id && (e.id === id || (e.id && e.id.toLowerCase() === String(id).toLowerCase())))
-      );
-      if (targetIdx >= 0) {
-        delete current[targetIdx].removeAudio;
-        current[targetIdx].audioRecording = {
-          id: id || `AUDIO-${enquiryNo || Date.now()}`,
-          fileName: name,
-          audioUrl: audioUrl,
-          driveFileUrl: audioUrl,
-          driveFileId: id || enquiryNo,
-          meetingTextSummary: meetingTextSummary || current[targetIdx].audioRecording?.meetingTextSummary || "",
-          durationSeconds: safeDurationSeconds,
-          fileSizeBytes: buffer.length,
-          mimeType: mimeType || "audio/webm",
-          recordedAt: new Date().toLocaleDateString() + " " + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          counsellorId: counsellorId || current[targetIdx].counsellorId || "COUNSELLOR-01",
-          counsellorName: counsellorName || current[targetIdx].counsellorName || "Counsellor",
-          enquiryNo: current[targetIdx].enquiryNo || enquiryNo,
-          studentName: current[targetIdx].studentName || studentName || "Student Enquiry"
-        };
-        writeCounsellingData(current);
-      } else if (enquiryNo && String(enquiryNo) !== "ENQ-PENDING") {
-        current.unshift({
-          id: id || `${enquiryNo}_${Date.now()}`,
-          enquiryNo: enquiryNo,
-          studentName: studentName || "Student Enquiry",
-          counsellorId: counsellorId || "COUNSELLOR-01",
-          counsellorName: counsellorName || "Admissions Counsellor",
-          admissionStatus: "Interested",
-          date: new Date().toISOString().slice(0, 10),
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          audioRecording: {
-            id: id || `AUDIO-${enquiryNo || Date.now()}`,
-            fileName: name,
-            audioUrl: audioUrl,
-            driveFileUrl: audioUrl,
-            driveFileId: id || enquiryNo,
-            meetingTextSummary: meetingTextSummary || "",
-            durationSeconds: safeDurationSeconds,
-            fileSizeBytes: buffer.length,
-            mimeType: mimeType || "audio/webm",
-            recordedAt: new Date().toLocaleDateString() + " " + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            counsellorId: counsellorId || "COUNSELLOR-01",
-            counsellorName: counsellorName || "Admissions Counsellor",
-            enquiryNo: enquiryNo,
-            studentName: studentName || "Student Enquiry"
-          }
-        });
-        writeCounsellingData(current);
-      }
-
-      // Automatically perform CCTV NVR FIFO rolling storage rotation
-      // to ensure total storage never exceeds the 10GB Cloudflare R2 / Server limit
-      let nvrRotationResult = { prunedCount: 0, freedBytes: 0 };
-      try {
-        nvrRotationResult = performNvrFifoRotation(false);
-      } catch (nvrErr) {
-        console.warn("NVR auto-rotation background check notice:", nvrErr);
-      }
-
-      return res.json({
-        success: true,
-        audioUrl,
-        textUrl,
-        filename: name,
-        bytes: buffer.length,
-        r2Synced,
-        durationSeconds: safeDurationSeconds,
-        nvrPrunedCount: nvrRotationResult.prunedCount,
-        nvrFreedBytes: nvrRotationResult.freedBytes
+      const result = await saveUploadedAudioBuffer({
+        buffer,
+        enquiryNo,
+        id,
+        storageKey,
+        filename,
+        mimeType,
+        meetingTextSummary,
+        durationSeconds,
+        counsellorId,
+        counsellorName,
+        studentName
       });
+      return res.json(result);
     } catch (err: any) {
       console.error("Audio upload error:", err);
       return res.status(500).json({ success: false, error: err?.message });
