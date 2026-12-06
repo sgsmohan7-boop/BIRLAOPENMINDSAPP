@@ -31,7 +31,8 @@ export default function TokenListReportModal({
 }: TokenListReportModalProps) {
   const [filterMode, setFilterMode] = useState<"daily" | "range">("daily");
   const now = new Date();
-  const todayYMD = now.toISOString().split("T")[0];
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const todayYMD = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
   const todayDMY = now.toLocaleDateString("en-GB").replace(/\//g, "-");
 
   const [fromDate, setFromDate] = useState<string>(todayYMD);
@@ -56,13 +57,19 @@ export default function TokenListReportModal({
     }
   };
 
-  // Helper to extract standard YYYY-MM-DD from any ParentSelfEntry
+  // Exclude headless skeleton records created by legacy partial updates on deleted docs
+  const hasValidIdentity = (e: ParentSelfEntry): boolean =>
+    Boolean(
+      e &&
+      (e.studentName?.trim() ||
+        e.contactNo?.trim() ||
+        e.fatherName?.trim() ||
+        e.motherName?.trim())
+    );
+
+  // Helper to extract standard YYYY-MM-DD from any ParentSelfEntry (prioritizes local dateKey/entryDate over UTC submittedAt)
   const getEntryDateYMD = (e: ParentSelfEntry): string => {
     if (e.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(e.dateKey)) return e.dateKey;
-    if (e.submittedAt) {
-      const ymd = e.submittedAt.split("T")[0];
-      if (/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
-    }
     const dmyStr = e.entryDate || (e.formattedDate ? e.formattedDate.split(" ")[0] : "");
     if (dmyStr) {
       const parts = dmyStr.split(/[\/\-]/);
@@ -74,28 +81,28 @@ export default function TokenListReportModal({
         }
       }
     }
+    if (e.submittedAt) {
+      const ymd = e.submittedAt.split("T")[0];
+      if (/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
+    }
     return "";
   };
 
   // Filter entries based on Day-Wise or Custom Date Range (From Date to To Date)
   const periodFilteredEntries = useMemo(() => {
     return (entries || []).filter(e => {
-      if (!e) return false;
+      if (!hasValidIdentity(e)) return false;
       const entryYMD = getEntryDateYMD(e);
       const dateDMY = e.entryDate || (e.formattedDate ? e.formattedDate.split(" ")[0] : "");
 
       if (filterMode === "daily") {
         return entryYMD === todayYMD || dateDMY === todayDMY;
       } else {
-        // "range"
-        let match = true;
-        if (fromDate && entryYMD) {
-          match = match && entryYMD >= fromDate;
-        }
-        if (toDate && entryYMD) {
-          match = match && entryYMD <= toDate;
-        }
-        return match;
+        // "range": never allow dateless entries to bypass fromDate/toDate filters
+        if ((fromDate || toDate) && !entryYMD) return false;
+        if (fromDate && entryYMD < fromDate) return false;
+        if (toDate && entryYMD > toDate) return false;
+        return true;
       }
     }).sort((a, b) => {
       const aDate = a.dateKey || a.entryDate || "";
@@ -103,7 +110,9 @@ export default function TokenListReportModal({
       if (aDate === bDate && a.dailyTokenNo && b.dailyTokenNo) {
         return a.dailyTokenNo - b.dailyTokenNo;
       }
-      return new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
+      const bTime = b.submittedAt ? new Date(b.submittedAt).getTime() : 0;
+      const aTime = a.submittedAt ? new Date(a.submittedAt).getTime() : 0;
+      return (Number.isFinite(bTime) ? bTime : 0) - (Number.isFinite(aTime) ? aTime : 0);
     });
   }, [entries, filterMode, fromDate, toDate, todayYMD, todayDMY]);
 
@@ -296,14 +305,17 @@ export default function TokenListReportModal({
               const counsellorDisplayName = isClaimed
                 ? (item.claimedByName || item.claimedBy || "Assigned Counsellor")
                 : "NO ONE CLAIM";
+              const tokenBadgeLabel = item.dailyTokenNo ? `#${item.dailyTokenNo}` : (item.onlineRefNo || "ONL");
+              const entryYMD = getEntryDateYMD(item);
+              const displayDate = item.entryDate || item.formattedDate || (entryYMD ? entryYMD.split("-").reverse().join("-") : "Date N/A");
 
               return `
                 <tr>
-                  <td style="text-align: center; font-weight: 900; color: #c2410c;">#${item.dailyTokenNo || 1}</td>
-                  <td style="font-family: monospace;">${item.entryDate || item.formattedDate || "Today"}</td>
-                  <td><strong>${item.studentName}</strong> <span style="color:#64748b; font-size:9px;">(Class ${item.applyingForClass})</span></td>
+                  <td style="text-align: center; font-weight: 900; color: #c2410c;">${tokenBadgeLabel}</td>
+                  <td style="font-family: monospace;">${displayDate}</td>
+                  <td><strong>${item.studentName || "Unknown Student"}</strong> ${item.applyingForClass ? `<span style="color:#64748b; font-size:9px;">(Class ${item.applyingForClass})</span>` : ""}</td>
                   <td>${item.fatherName || item.motherName || "Parent"}</td>
-                  <td style="font-family: monospace; font-weight: 700;">📞 ${item.contactNo}</td>
+                  <td style="font-family: monospace; font-weight: 700;">${item.contactNo ? `📞 ${item.contactNo}` : "—"}</td>
                   <td>
                     ${isClaimed 
                       ? `<span class="badge-claimed">Claimed: ${counsellorDisplayName}</span>` 
@@ -340,8 +352,8 @@ export default function TokenListReportModal({
       const isClaimed = item.status === "claimed" || Boolean(item.claimedByName || item.claimedBy);
       const counsellor = isClaimed ? (item.claimedByName || item.claimedBy || "Counsellor") : "NO ONE CLAIM";
       return [
-        `"#${item.dailyTokenNo || 1}"`,
-        `"${item.entryDate || item.formattedDate || ""}"`,
+        `"${item.dailyTokenNo ? `#${item.dailyTokenNo}` : (item.onlineRefNo || "ONL")}"`,
+        `"${item.entryDate || item.formattedDate || getEntryDateYMD(item) || ""}"`,
         `"${(item.studentName || "").replace(/"/g, '""')}"`,
         `"${item.applyingForClass || ""}"`,
         `"${(item.fatherName || item.motherName || "Parent").replace(/"/g, '""')}"`,
@@ -593,20 +605,29 @@ export default function TokenListReportModal({
                       ? (item.claimedByName || item.claimedBy || "Counsellor")
                       : "NO ONE CLAIM";
 
+                    const tokenBadgeLabel = item.dailyTokenNo
+                      ? `#${item.dailyTokenNo}`
+                      : (item.onlineRefNo || "ONL");
+                    const entryYMD = getEntryDateYMD(item);
+                    const formattedSubtitle = [
+                      item.applyingForClass ? `Class ${item.applyingForClass}` : "",
+                      item.entryDate || item.formattedDate || (entryYMD ? entryYMD.split("-").reverse().join("-") : "")
+                    ].filter(Boolean).join(" • ") || "Date N/A";
+
                     return (
                       <tr key={item.id || idx} className="hover:bg-[#FFFBF6] dark:hover:bg-slate-900/50 transition-colors">
                         {/* Token Badge */}
                         <td className="p-3.5 text-center font-black">
                           <span className="px-2.5 py-1 rounded-lg bg-[#FFEDD5] text-[#C2410C] border border-[#FDBA74] text-xs font-mono font-black inline-block">
-                            #{item.dailyTokenNo || (idx + 1)}
+                            {tokenBadgeLabel}
                           </span>
                         </td>
 
                         {/* 1. Student Name */}
                         <td className="p-3.5">
-                          <div className="font-extrabold text-[#1F2937] dark:text-white text-sm">{item.studentName}</div>
+                          <div className="font-extrabold text-[#1F2937] dark:text-white text-sm">{item.studentName || "Unknown Student"}</div>
                           <span className="text-[10px] text-[#6B7280] dark:text-slate-400 font-medium">
-                            Class {item.applyingForClass} • {item.entryDate || item.formattedDate || "Today"}
+                            {formattedSubtitle}
                           </span>
                         </td>
 
@@ -617,13 +638,17 @@ export default function TokenListReportModal({
 
                         {/* 3. Mobile Number */}
                         <td className="p-3.5">
-                          <a 
-                            href={`tel:${item.contactNo}`} 
-                            className="font-mono font-bold text-[#0F6E6A] dark:text-emerald-400 hover:underline flex items-center gap-1"
-                          >
-                            <Phone size={12} className="shrink-0" />
-                            <span>{item.contactNo}</span>
-                          </a>
+                          {item.contactNo?.trim() ? (
+                            <a 
+                              href={`tel:${item.contactNo}`} 
+                              className="font-mono font-bold text-[#0F6E6A] dark:text-emerald-400 hover:underline flex items-center gap-1"
+                            >
+                              <Phone size={12} className="shrink-0" />
+                              <span>{item.contactNo}</span>
+                            </a>
+                          ) : (
+                            <span className="text-[#9CA3AF] font-medium">—</span>
+                          )}
                         </td>
 
                         {/* 4. Counsellor Name */}

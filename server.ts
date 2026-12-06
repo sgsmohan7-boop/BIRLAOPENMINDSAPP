@@ -1134,10 +1134,25 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
     return PARENT_STATUS_RANK[String(status || "pending").toLowerCase()] || 1;
   }
 
+  function hasValidParentIdentity(entry: any): boolean {
+    return Boolean(
+      entry &&
+      (String(entry.studentName || "").trim() ||
+        String(entry.contactNo || "").trim() ||
+        String(entry.fatherName || "").trim() ||
+        String(entry.motherName || "").trim())
+    );
+  }
+
+  function formatLocalYMD(d: Date): string {
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
   function mergeParentEntryArrays(diskList: any[], mongoList: any[]): any[] {
     const map = new Map<string, any>();
     for (const item of [...diskList, ...mongoList]) {
-      if (!item || !item.id) continue;
+      if (!item || !item.id || !hasValidParentIdentity(item)) continue;
       const existing = map.get(item.id);
       if (!existing) {
         map.set(item.id, item);
@@ -1165,7 +1180,7 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
       if (fs.existsSync(PARENT_SELF_ENTRIES_FILE)) {
         const raw = fs.readFileSync(PARENT_SELF_ENTRIES_FILE, "utf-8");
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
+        return Array.isArray(parsed) ? parsed.filter(hasValidParentIdentity) : [];
       }
     } catch (err) {
       console.warn("Notice loading parent_self_entries.json:", err);
@@ -1251,15 +1266,16 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
     if (scope === "today") {
       const now = new Date();
       const todayDMY = now.toLocaleDateString("en-GB").replace(/\//g, "-");
-      const todayYMD = now.toISOString().split("T")[0];
+      const todayYMD = formatLocalYMD(now);
       const filtered = parentSelfEntriesInMemory.filter(e => {
+        if (!hasValidParentIdentity(e)) return false;
         if (e.status === "pending") return true;
         const eDate = e.dateKey || e.entryDate || (e.formattedDate ? e.formattedDate.split(" ")[0] : "");
         return eDate === todayYMD || eDate === todayDMY;
       });
       return res.json({ success: true, entries: filtered });
     }
-    return res.json({ success: true, entries: parentSelfEntriesInMemory });
+    return res.json({ success: true, entries: parentSelfEntriesInMemory.filter(hasValidParentIdentity) });
   });
 
   // GET /api/parent-self-entry/next-token (Ultra-fast server authoritative daily token inquiry)
@@ -1269,7 +1285,7 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
       const now = new Date();
       const todayDmy = now.toLocaleDateString("en-GB").replace(/\//g, "-");
       const queryDate = (req.query.date as string) || todayDmy;
-      const dateKey = now.toISOString().split("T")[0];
+      const dateKey = formatLocalYMD(now);
 
       let maxToken = 0;
       parentSelfEntriesInMemory.forEach((e: any) => {
@@ -1338,7 +1354,7 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
 
       const now = new Date();
       const dmy = now.toLocaleDateString("en-GB").replace(/\//g, "-");
-      const dateKey = now.toISOString().split("T")[0];
+      const dateKey = formatLocalYMD(now);
 
       if (!entry.entryDate) entry.entryDate = dmy;
       if (!entry.dateKey) entry.dateKey = dateKey;
@@ -1461,18 +1477,8 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
 
       const item = parentSelfEntriesInMemory.find(e => e.id === targetId);
       if (!item) {
-        // Record as dismissed or claimed tombstone so it never resurrects
-        const tombstone = {
-          id: targetId,
-          status: (status as any) || "dismissed",
-          claimedBy: counsellorId || "COUNSELLOR-01",
-          claimedByName: counsellorName || "Admissions Counsellor",
-          claimedAt: new Date().toISOString()
-        };
-        parentSelfEntriesInMemory.push(tombstone);
-        saveParentSelfEntriesToDisk(parentSelfEntriesInMemory);
-        syncParentEntryToMongoAsync(tombstone);
-        return res.json({ success: true, entry: tombstone });
+        // Never insert headless tombstone skeletons without student/parent details
+        return res.json({ success: true, skipped: true });
       }
 
       item.status = (status as any) || "claimed";
@@ -1499,29 +1505,20 @@ ${realSpokenKeyPoints.length > 0 ? realSpokenKeyPoints.map(p => `  - ${p}`).join
       }
 
       const idx = parentSelfEntriesInMemory.findIndex(e => e.id === targetId);
-      const nowStr = new Date().toISOString();
-      let saved: any;
-      if (idx >= 0) {
-        saved = {
-          ...parentSelfEntriesInMemory[idx],
-          status: "dismissed",
-          dismissedBy: counsellorName || counsellorId || "Counsellor",
-          dismissedById: counsellorId || "COUNSELLOR-01",
-          dismissedAt: nowStr,
-          dismissedReason: reason || "Dismissed from live queue"
-        };
-        parentSelfEntriesInMemory[idx] = saved;
-      } else {
-        saved = {
-          id: targetId,
-          status: "dismissed",
-          dismissedBy: counsellorName || counsellorId || "Counsellor",
-          dismissedById: counsellorId || "COUNSELLOR-01",
-          dismissedAt: nowStr,
-          dismissedReason: reason || "Dismissed from live queue"
-        };
-        parentSelfEntriesInMemory.push(saved);
+      if (idx < 0) {
+        // Never create headless skeleton records when dismissing an absent/already-deleted entry
+        return res.json({ success: true, skipped: true });
       }
+      const nowStr = new Date().toISOString();
+      const saved = {
+        ...parentSelfEntriesInMemory[idx],
+        status: "dismissed",
+        dismissedBy: counsellorName || counsellorId || "Counsellor",
+        dismissedById: counsellorId || "COUNSELLOR-01",
+        dismissedAt: nowStr,
+        dismissedReason: reason || "Dismissed from live queue"
+      };
+      parentSelfEntriesInMemory[idx] = saved;
       saveParentSelfEntriesToDisk(parentSelfEntriesInMemory);
       syncParentEntryToMongoAsync(saved);
       return res.json({ success: true, entry: saved });

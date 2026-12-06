@@ -16,6 +16,7 @@ import {
   doc, 
   onSnapshot, 
   setDoc, 
+  updateDoc,
   deleteDoc, 
   getDocs,
   getDocsFromServer,
@@ -816,6 +817,34 @@ export async function saveDocument(collectionName: string, id: string, data: any
     }
     console.error(`Firestore saveDocument error [${path}]:`, error);
     handleFirestoreError(error, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+export async function updateDocumentIfExists(collectionName: string, id: string, data: any): Promise<boolean> {
+  if (!isFirebaseConfigured() || !isAllowedFirestoreCollection(collectionName)) return false;
+  if (isFirestoreWriteQuotaExhausted()) {
+    return false;
+  }
+  const rawId = id && String(id).trim() ? String(id).trim() : "";
+  if (!rawId) return false;
+  const docId = rawId.replace(/\//g, "_");
+  const path = `${collectionName}/${docId}`;
+  try {
+    const sanitized = cleanForFirestore(data);
+    await updateDoc(doc(db, collectionName, docId), sanitized);
+    transientWriteBackoffUntil = 0;
+    return true;
+  } catch (error: any) {
+    if (error?.code === "not-found" || String(error?.message || "").toLowerCase().includes("no document to update")) {
+      return false;
+    }
+    if (isQuotaError(error)) {
+      markWriteQuotaExhausted(60000);
+      return false;
+    }
+    console.error(`Firestore updateDocumentIfExists error [${path}]:`, error);
+    handleFirestoreError(error, OperationType.UPDATE, path);
     return false;
   }
 }

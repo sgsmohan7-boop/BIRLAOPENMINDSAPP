@@ -121,7 +121,7 @@ import {
   deduplicateEnquiries
 } from "../utils/storage";
 import { deleteAudioRecordingBlob, findAudioRecordingBlob, formatAudioDuration, sanitizeAudioDuration, saveAudioRecordingBlob } from "../utils/audioStorage";
-import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, deleteDocument, getNextDailyTokenNo, isFirestoreQuotaExhausted, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore } from "../utils/firebase";
+import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, updateDocumentIfExists, deleteDocument, getNextDailyTokenNo, isFirestoreQuotaExhausted, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore } from "../utils/firebase";
 import { printOfficialAdmissionForm } from "../utils/printAdmissionForm";
 import { normalizeCounsellorIdentity } from "../utils/counsellorNormalizer";
 import { synthesizeAndMergeEnquiries, formatCanonicalEnquiryNo, extractEnquirySerialNum, isSameStudentRecord, compareEnquiriesBySerial } from "../utils/enquirySynthesis";
@@ -145,11 +145,21 @@ function getParentEntryStatusRank(status?: string): number {
   return 0;
 }
 
+function hasValidParentIdentity(entry?: Partial<ParentSelfEntry> | null): boolean {
+  return Boolean(
+    entry &&
+    (entry.studentName?.trim() ||
+      entry.contactNo?.trim() ||
+      entry.fatherName?.trim() ||
+      entry.motherName?.trim())
+  );
+}
+
 function deduplicateParentEntries(entries: ParentSelfEntry[], treatFirestoreAuthoritative = false): ParentSelfEntry[] {
   const globalDismissedSet = treatFirestoreAuthoritative ? new Set<string>() : new Set(getDismissedParentEntryIds());
   const map = new Map<string, ParentSelfEntry>();
   for (const rawItem of entries) {
-    if (!rawItem || !rawItem.id) continue;
+    if (!rawItem || !rawItem.id || !hasValidParentIdentity(rawItem)) continue;
     // Never mutate source objects in place; enforce global dismissed state cleanly when offline/local-only
     const item: ParentSelfEntry = globalDismissedSet.has(rawItem.id)
       ? { ...rawItem, status: "dismissed" }
@@ -1651,7 +1661,7 @@ export default function CounsellingPortal({
       for (const relId of releaseIds) {
         try {
           if (isFirebaseConfigured()) {
-            await saveDocument("parent_self_entries", relId, {
+            await updateDocumentIfExists("parent_self_entries", relId, {
               status: "pending",
               claimedBy: null,
               claimedByName: null,
@@ -1733,7 +1743,7 @@ export default function CounsellingPortal({
 
     try {
       if (isFirebaseConfigured()) {
-        await saveDocument("parent_self_entries", entryId, {
+        await updateDocumentIfExists("parent_self_entries", entryId, {
           skippedByCounsellorIds: nextSkipped
         });
       }
@@ -1789,7 +1799,7 @@ export default function CounsellingPortal({
     // 2. Update Firestore with status: "dismissed"
     try {
       if (isFirebaseConfigured()) {
-        await saveDocument("parent_self_entries", entryId, {
+        await updateDocumentIfExists("parent_self_entries", entryId, {
           status: "dismissed",
           dismissedBy: counsellorName,
           dismissedById: counsellorId,
@@ -1870,7 +1880,7 @@ export default function CounsellingPortal({
 
     try {
       if (isFirebaseConfigured()) {
-        await saveDocument("parent_self_entries", entry.id, {
+        await updateDocumentIfExists("parent_self_entries", entry.id, {
           status: "pending",
           dismissedBy: null,
           dismissedById: null,
@@ -2025,7 +2035,7 @@ export default function CounsellingPortal({
 
     // Update Firestore so other counsellors immediately see this parent is claimed
     try {
-      await saveDocument("parent_self_entries", entry.id, {
+      await updateDocumentIfExists("parent_self_entries", entry.id, {
         status: "claimed",
         claimedBy: currentCounsellorId,
         claimedByName: currentCounsellorName,
@@ -2428,13 +2438,13 @@ export default function CounsellingPortal({
     try {
       if (isFirebaseConfigured()) {
         await Promise.all([
-          saveDocument("parent_self_entries", entry1.id, {
+          updateDocumentIfExists("parent_self_entries", entry1.id, {
             status: "claimed",
             claimedBy: currentCounsellorId,
             claimedByName: currentCounsellorName,
             claimedAt: claimTime
           }),
-          saveDocument("parent_self_entries", entry2.id, {
+          updateDocumentIfExists("parent_self_entries", entry2.id, {
             status: "claimed",
             claimedBy: currentCounsellorId,
             claimedByName: currentCounsellorName,
@@ -4014,7 +4024,7 @@ export default function CounsellingPortal({
     // Sync completion to Firestore & Server API for all matched claimed tokens
     for (const cid of matchedIdsToSync) {
       try {
-        saveDocument("parent_self_entries", cid, {
+        updateDocumentIfExists("parent_self_entries", cid, {
           status: "completed",
           completedEnquiryNo: updated.enquiryNo,
           completedAt: completedAtIso,
@@ -7007,7 +7017,7 @@ Warm regards,
                         dismissedAt: nowStr
                       });
                       if (isFirebaseConfigured()) {
-                        saveDocument("parent_self_entries", e.id, {
+                        updateDocumentIfExists("parent_self_entries", e.id, {
                           status: "dismissed",
                           dismissedBy: counsellorName,
                           dismissedById: counsellorId,

@@ -736,7 +736,13 @@ export default function App() {
       // 2. Replace local parent_self_entries with authoritative cloud snapshot (filtered by deleted tombstones)
       if (Array.isArray(cloudAllParents)) {
         const deletedSetForParents = new Set(getDeletedEnquiryIds().map(x => x.toLowerCase()));
-        const filteredParents = cloudAllParents.filter(p => p && !deletedSetForParents.has((p.id || "").trim().toLowerCase()));
+        const filteredParents = cloudAllParents.filter(p =>
+          Boolean(
+            p &&
+            !deletedSetForParents.has((p.id || "").trim().toLowerCase()) &&
+            (p.studentName?.trim() || p.contactNo?.trim() || p.fatherName?.trim() || p.motherName?.trim())
+          )
+        );
         cloudParentsRef.current = filteredParents;
         setParentSelfEntries(filteredParents);
         saveParentSelfEntries(filteredParents);
@@ -1472,7 +1478,13 @@ export default function App() {
           // Never overwrite already-verified server state with a stale IndexedDB cache snapshot
           if (meta?.fromCache && cloudSyncVerifiedRef.current && cloudParentsRef.current !== null) return;
           const deletedSetForParents = new Set(getDeletedEnquiryIds().map(x => x.toLowerCase()));
-          const filteredParents = parentDocs.filter(p => p && !deletedSetForParents.has((p.id || "").trim().toLowerCase()));
+          const filteredParents = parentDocs.filter(p =>
+            Boolean(
+              p &&
+              !deletedSetForParents.has((p.id || "").trim().toLowerCase()) &&
+              (p.studentName?.trim() || p.contactNo?.trim() || p.fatherName?.trim() || p.motherName?.trim())
+            )
+          );
           cloudParentsRef.current = filteredParents;
           setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(filteredParents) ? prev : filteredParents));
           saveParentSelfEntries(filteredParents);

@@ -266,7 +266,13 @@ export default function ManagementPortal({
           "parent_self_entries",
           (items) => {
             if (Array.isArray(items)) {
-              const dismissed = items.filter(i => i.status === "dismissed");
+              const dismissed = items.filter(i =>
+                Boolean(
+                  i &&
+                  i.status === "dismissed" &&
+                  (i.studentName?.trim() || i.contactNo?.trim() || i.fatherName?.trim() || i.motherName?.trim())
+                )
+              );
               const local = loadDismissedParentEntries();
               const map = new Map<string, ParentSelfEntry>();
               local.forEach(e => map.set(e.id, e));
