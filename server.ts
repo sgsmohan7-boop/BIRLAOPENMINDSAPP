@@ -4768,6 +4768,18 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
       console.log(`🚀 Birla IT Helpdesk full-stack server running on port ${PORT}`);
     });
 
+    // Prevent Node.js default 5s keepAliveTimeout race ("read: connection reset by peer" on pre-warm / proxy pools)
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
+    server.requestTimeout = 120000;
+
+    server.on("clientError", (err: any, socket) => {
+      if (err?.code === "ECONNRESET" || !socket.writable) return;
+      try {
+        socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      } catch {}
+    });
+
     if (!liveTranscribeWss) {
       liveTranscribeWss = new WebSocketServer({ noServer: true });
       liveTranscribeWss.on("connection", async (clientWs: WebSocket) => {
@@ -4886,7 +4898,7 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
       express.static(path.join(distPath, "assets"), { maxAge: "7d", immutable: true, fallthrough: false })
     );
     app.use(express.static(distPath, { maxAge: 0, etag: true, index: false }));
-    app.get("*", (req, res, next) => {
+    app.get("*", (req, res) => {
       if (req.path.startsWith("/api/") || req.path.startsWith("/assets/")) {
         return res.status(404).end();
       }
@@ -4902,57 +4914,73 @@ Next Milestone: Proactive engagement with parent within 24-48 hours to complete 
     });
     startListening();
   } else {
-    try {
-      const { createServer: createViteServer } = await import("vite");
-      const viteDevServer = await createViteServer({
-        server: { middlewareMode: true, hmr: false },
-        appType: "custom",
-      });
-      app.use(viteDevServer.middlewares);
+    let viteDevServer: any = null;
+    let resolveViteReady!: () => void;
+    const viteReadyPromise = new Promise<void>((resolve) => {
+      resolveViteReady = resolve;
+    });
 
-      // Serve Vite-transformed index.html for all non-API navigation routes
-      app.use("*", async (req, res, next) => {
-        const urlPath = (req.originalUrl || req.url || "").split("?")[0];
-        if (urlPath.startsWith("/api/") || urlPath.startsWith("/assets/")) {
-          return res.status(404).end();
-        }
-        try {
-          const indexPath = path.resolve(process.cwd(), "index.html");
-          if (fs.existsSync(indexPath)) {
-            let template = fs.readFileSync(indexPath, "utf-8");
+    // Gate Vite middleware cleanly so port 3000 accepts pre-warm requests immediately without dropping connections
+    app.use(async (req, res, next) => {
+      const urlPath = (req.originalUrl || req.url || "").split("?")[0];
+      if (urlPath.startsWith("/api/")) return next();
+      await viteReadyPromise;
+      if (viteDevServer) {
+        return viteDevServer.middlewares(req, res, next);
+      }
+      return next();
+    });
+
+    // Serve Vite-transformed index.html for all non-API GET navigation routes
+    app.get("*", async (req, res, next) => {
+      const urlPath = (req.originalUrl || req.url || "").split("?")[0];
+      if (urlPath.startsWith("/api/") || urlPath.startsWith("/assets/")) {
+        return res.status(404).end();
+      }
+      await viteReadyPromise;
+      try {
+        const indexPath = path.resolve(process.cwd(), "index.html");
+        if (fs.existsSync(indexPath)) {
+          let template = fs.readFileSync(indexPath, "utf-8");
+          if (viteDevServer) {
             template = await viteDevServer.transformIndexHtml(req.originalUrl || "/", template);
-            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-            res.setHeader("Pragma", "no-cache");
-            res.setHeader("Expires", "0");
-            return res.status(200).set({ "Content-Type": "text/html; charset=utf-8" }).send(template);
           }
-          next();
-        } catch (e: any) {
-          if (viteDevServer && viteDevServer.ssrFixStacktrace) {
-            viteDevServer.ssrFixStacktrace(e);
-          }
-          console.warn("Dev index.html transform warning:", e?.message || e);
+          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+          res.setHeader("Pragma", "no-cache");
+          res.setHeader("Expires", "0");
+          return res.status(200).set({ "Content-Type": "text/html; charset=utf-8" }).send(template);
+        }
+        next();
+      } catch (e: any) {
+        if (viteDevServer && viteDevServer.ssrFixStacktrace) {
+          viteDevServer.ssrFixStacktrace(e);
+        }
+        console.warn("Dev index.html transform warning:", e?.message || e);
+        if (!res.headersSent) {
           const rawIndex = path.resolve(process.cwd(), "index.html");
           if (fs.existsSync(rawIndex)) {
             res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
             return res.sendFile(rawIndex);
           }
-          next(e);
         }
+        next(e);
+      }
+    });
+
+    // Open port 3000 right away while Vite middleware initializes
+    startListening();
+
+    try {
+      const { createServer: createViteServer } = await import("vite");
+      viteDevServer = await createViteServer({
+        server: { middlewareMode: true, hmr: false },
+        appType: "custom",
       });
     } catch (err) {
       console.error("Vite middleware dev server error:", err);
-      const fallbackIndex = fs.existsSync(path.join(distPath, "index.html"))
-        ? path.join(distPath, "index.html")
-        : path.join(process.cwd(), "index.html");
-      app.use("*", (req, res, next) => {
-        if (req.path.startsWith("/api/")) return next();
-        res.sendFile(fallbackIndex);
-      });
+    } finally {
+      resolveViteReady();
     }
-
-    // Start listening on port 3000 after Vite middleware is cleanly attached
-    startListening();
   }
 
 export default app;
