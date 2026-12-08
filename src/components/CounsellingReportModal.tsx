@@ -173,16 +173,34 @@ export default function CounsellingReportModal({
     if (e.academicYear) {
       const trimmed = e.academicYear.trim();
       if (/^\d{4}-\d{4}$/.test(trimmed)) return trimmed;
-      if (trimmed.includes("2029")) return "2029-2030";
-      if (trimmed.includes("2028")) return "2028-2029";
-      if (trimmed.includes("2027")) return "2027-2028";
+      const fullRange = trimmed.match(/(20\d{2})\s*[-/]\s*(20\d{2})/);
+      if (fullRange) {
+        const start = parseInt(fullRange[1], 10);
+        const end = parseInt(fullRange[2], 10);
+        if (end > start) return `${start}-${end}`;
+      }
+      const shortRange = trimmed.match(/(?:^|[^0-9])(\d{2})\s*[-/]\s*(\d{2})(?:$|[^0-9])/);
+      if (shortRange) {
+        const start = 2000 + parseInt(shortRange[1], 10);
+        const end = 2000 + parseInt(shortRange[2], 10);
+        if (end === start + 1) return `${start}-${end}`;
+      }
       if (trimmed.includes("2026")) return "2026-2027";
+      if (trimmed.includes("2027")) return "2027-2028";
+      if (trimmed.includes("2028")) return "2028-2029";
+      if (trimmed.includes("2029")) return "2029-2030";
     }
     const rawNo = (e.enquiryNo || e.id || "").toUpperCase();
-    if (rawNo.includes("2029") || rawNo.includes("29-30")) return "2029-2030";
-    if (rawNo.includes("2028") || rawNo.includes("28-29")) return "2028-2029";
-    if (rawNo.includes("2027") || rawNo.includes("27-28")) return "2027-2028";
-    if (rawNo.includes("2026") || rawNo.includes("26-27")) return "2026-2027";
+    const noRange = rawNo.match(/(20\d{2})\s*[-/]\s*(20\d{2})/);
+    if (noRange) {
+      const start = parseInt(noRange[1], 10);
+      const end = parseInt(noRange[2], 10);
+      if (end > start) return `${start}-${end}`;
+    }
+    if (/(?:^|[^0-9])29-30(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2029(?:$|[-_])/.test(rawNo)) return "2029-2030";
+    if (/(?:^|[^0-9])28-29(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2028(?:$|[-_])/.test(rawNo)) return "2028-2029";
+    if (/(?:^|[^0-9])27-28(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2027(?:$|[-_])/.test(rawNo)) return "2027-2028";
+    if (/(?:^|[^0-9])26-27(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2026(?:$|[-_])/.test(rawNo)) return "2026-2027";
 
     const d = parseEnquiryDate(e.date, e.createdAt);
     if (d) {

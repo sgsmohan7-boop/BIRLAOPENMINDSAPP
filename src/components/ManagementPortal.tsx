@@ -78,6 +78,7 @@ import autoTable from "jspdf-autotable";
 import {
   loadSavedAcademicYears,
   mergeAcademicYearsList,
+  normalizeAcademicYearInput,
   shortYearLabel,
   subscribeAdmissionTargets
 } from "../utils/admissionTargets";
@@ -837,16 +838,36 @@ export default function ManagementPortal({
   const resolveEnquiryAcademicYear = (enq: CounsellingEnquiry): string => {
     const raw = (enq?.academicYear || "").trim();
     if (raw) {
-      if (raw.includes("2029") || raw.includes("29-30")) return "2029-2030";
-      if (raw.includes("2028") || raw.includes("28-29")) return "2028-2029";
-      if (raw.includes("2027") || raw.includes("27-28")) return "2027-2028";
-      if (raw.includes("2026") || raw.includes("26-27")) return "2026-2027";
+      const normalized = normalizeAcademicYearInput(raw);
+      if (normalized) return normalized;
+      const fullRange = raw.match(/(20\d{2})\s*[-/]\s*(20\d{2})/);
+      if (fullRange) {
+        const start = parseInt(fullRange[1], 10);
+        const end = parseInt(fullRange[2], 10);
+        if (end > start) return `${start}-${end}`;
+      }
+      const shortRange = raw.match(/(?:^|[^0-9])(\d{2})\s*[-/]\s*(\d{2})(?:$|[^0-9])/);
+      if (shortRange) {
+        const start = 2000 + parseInt(shortRange[1], 10);
+        const end = 2000 + parseInt(shortRange[2], 10);
+        if (end === start + 1) return `${start}-${end}`;
+      }
+      if (raw.includes("2026")) return "2026-2027";
+      if (raw.includes("2027")) return "2027-2028";
+      if (raw.includes("2028")) return "2028-2029";
+      if (raw.includes("2029")) return "2029-2030";
       return raw;
     }
     const rawNo = (enq?.enquiryNo || enq?.id || "").toUpperCase();
-    if (rawNo.includes("2029") || rawNo.includes("29-30")) return "2029-2030";
-    if (rawNo.includes("2028") || rawNo.includes("28-29")) return "2028-2029";
-    if (rawNo.includes("2027") || rawNo.includes("27-28")) return "2027-2028";
+    const noRange = rawNo.match(/(20\d{2})\s*[-/]\s*(20\d{2})/);
+    if (noRange) {
+      const start = parseInt(noRange[1], 10);
+      const end = parseInt(noRange[2], 10);
+      if (end > start) return `${start}-${end}`;
+    }
+    if (/(?:^|[^0-9])29-30(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2029(?:$|[-_])/.test(rawNo)) return "2029-2030";
+    if (/(?:^|[^0-9])28-29(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2028(?:$|[-_])/.test(rawNo)) return "2028-2029";
+    if (/(?:^|[^0-9])27-28(?:$|[^0-9])/.test(rawNo) || /(?:^|[-_])2027(?:$|[-_])/.test(rawNo)) return "2027-2028";
     return "2026-2027";
   };
 
@@ -2319,7 +2340,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             {comparisonAcademicYears.map((yr) => {
               const info = academicYearSummary.byYear[yr] || { year: yr, shortLabel: shortYearLabel(yr), totalLeads: 0, confirmed: 0, conversionRate: 0, confirmedAmount: 0 };
               const active = selectedAcademicYear === yr;
-              const isNextYr = yr.includes("2027");
+              const isNextYr = yr.startsWith("2027-");
               return (
                 <button
                   key={`report-card-${yr}`}
