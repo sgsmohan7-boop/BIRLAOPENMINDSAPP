@@ -563,11 +563,25 @@ export default function App() {
         // Match against cloudForms by SAME student (never match a different student who happens to hold same ENQ number)
         const cloudSameStudent = cloudForms.find(cf => isSameStudentRecord(cf, localItem));
         if (cloudSameStudent) {
-          // Only keep local edit if explicitly marked unsynced AND strictly newer than cloud version
           const localTs = Number(localItem.updatedAtTimestamp || 0);
           const cloudTs = Number(cloudSameStudent.updatedAtTimestamp || 0);
+          const localConfirmed = localItem.admissionStatus === "Admission Confirmed";
+          const cloudConfirmedOrCancelled =
+            cloudSameStudent.admissionStatus === "Admission Confirmed" ||
+            cloudSameStudent.admissionStatus === "Admission Cancelled";
+
           if (isExplicitlyUnsynced && localTs > cloudTs) {
             pending.push(localItem);
+          } else if (isExplicitlyUnsynced && localConfirmed && !cloudConfirmedOrCancelled) {
+            // Preserve unsynced local Admission Confirmed even if a background sweep bumped cloud timestamp
+            pending.push({
+              ...cloudSameStudent,
+              ...localItem,
+              admissionStatus: "Admission Confirmed",
+              followUpDate: "",
+              amountPaid: Math.max(Number(localItem.amountPaid || 0), Number(cloudSameStudent.amountPaid || 0)),
+              updatedAtTimestamp: Math.max(localTs, cloudTs) + 1
+            });
           } else {
             unmarkEnquiryUnsynced(localItem.id, localItem.enquiryNo);
           }
@@ -1039,8 +1053,27 @@ export default function App() {
           delete nextRec.queuedBackgroundUpload;
           delete nextRec.cloudUploadedThisSession;
 
+          const cloudMatch = (cloudFormsRef.current || []).find(cf =>
+            (cf.id && item.id && cf.id.toLowerCase() === item.id.toLowerCase()) ||
+            (cf.enquiryNo && item.enquiryNo && cf.enquiryNo.toLowerCase() === item.enquiryNo.toLowerCase())
+          );
+          const authoritativeBase =
+            cloudMatch &&
+            (cloudMatch.admissionStatus === "Admission Confirmed" || cloudMatch.admissionStatus === "Admission Cancelled") &&
+            item.admissionStatus !== cloudMatch.admissionStatus
+              ? {
+                  ...item,
+                  admissionStatus: cloudMatch.admissionStatus,
+                  amountPaid: Math.max(Number(item.amountPaid || 0), Number(cloudMatch.amountPaid || 0)),
+                  followUpDate: cloudMatch.followUpDate ?? item.followUpDate,
+                  followUpRemarks: cloudMatch.followUpRemarks || item.followUpRemarks,
+                  followUpLogs: (cloudMatch.followUpLogs?.length || 0) >= (item.followUpLogs?.length || 0) ? cloudMatch.followUpLogs : item.followUpLogs,
+                  updatedAt: cloudMatch.updatedAt || item.updatedAt
+                }
+              : item;
+
           const updatedItem: CounsellingEnquiry = {
-            ...item,
+            ...authoritativeBase,
             audioRecording: nextRec,
             updatedAtTimestamp: Date.now()
           };
@@ -1911,18 +1944,27 @@ export default function App() {
       const syncSig = `${targetDocId.toLowerCase()}:${targetEnquiry.updatedAtTimestamp || saveTimestamp}`;
       backfilledIdsRef.current.add(syncSig);
 
-      // Strictly save 1 document per form into canonical counselling_forms collection
-      saveDocument("counselling_forms", targetDocId, firestoreEnquiry)
-        .then((ok) => {
-          if (ok) {
-            unmarkEnquiryUnsynced(targetDocId, targetEnquiry.id, targetEnquiry.enquiryNo);
-          } else {
-            backfilledIdsRef.current.delete(syncSig);
-          }
-        })
-        .catch(() => {
-          backfilledIdsRef.current.delete(syncSig);
-        });
+      // Strictly save 1 document per form into canonical counselling_forms collection with automatic retry
+      const attemptSave = (attempt: number) => {
+        saveDocument("counselling_forms", targetDocId, firestoreEnquiry)
+          .then((ok) => {
+            if (ok) {
+              unmarkEnquiryUnsynced(targetDocId, targetEnquiry.id, targetEnquiry.enquiryNo);
+            } else if (attempt < 2) {
+              setTimeout(() => attemptSave(attempt + 1), attempt === 0 ? 900 : 2500);
+            } else {
+              backfilledIdsRef.current.delete(syncSig);
+            }
+          })
+          .catch(() => {
+            if (attempt < 2) {
+              setTimeout(() => attemptSave(attempt + 1), attempt === 0 ? 900 : 2500);
+            } else {
+              backfilledIdsRef.current.delete(syncSig);
+            }
+          });
+      };
+      attemptSave(0);
 
       // Clean up legacy document if targetEnquiry previously had a timestamp-suffixed ID
       if (enquiry.id && enquiry.id !== targetDocId && /_(\d{10,})$/.test(enquiry.id)) {

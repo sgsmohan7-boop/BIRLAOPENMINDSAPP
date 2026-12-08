@@ -156,6 +156,13 @@ test("Firebase config and Firestore rules remain aligned for core collections", 
   }
 });
 
+// 8. Admission confirmation persistence & anti-downgrade protection guard
+test("App.tsx retries failed form saves and protects unsynced Admission Confirmed from stale overwrite", () => {
+  const appSrc = readRel("src/App.tsx");
+  assert(appSrc.includes('localConfirmed && !cloudConfirmedOrCancelled'), "collectPendingUnsyncedLocals must preserve unsynced local Admission Confirmed");
+  assert(appSrc.includes("const attemptSave = (attempt: number)"), "saveToFirestore must retry transient Firestore write failures");
+});
+
 let passed = 0;
 for (const c of checks) {
   try {
