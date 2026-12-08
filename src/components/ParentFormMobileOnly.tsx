@@ -160,8 +160,8 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
 
     setIsSubmitting(true);
     const now = new Date();
-    const dmy = now.toLocaleDateString("en-GB").replace(/\//g, "-");
-    const dateKey = now.toISOString().split("T")[0]; // YYYY-MM-DD
+    const dmy = `${String(now.getDate()).padStart(2, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}-${now.getFullYear()}`;
+    const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const id1 = `PSE-${now.getFullYear()}-${Math.floor(100 + Math.random() * 900)}-${Date.now()}`;
     const id2 = `PSE-${now.getFullYear()}-${Math.floor(100 + Math.random() * 900)}-${Date.now() + 1}`;
@@ -179,13 +179,16 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
           new Promise<null>((r) => setTimeout(() => r(null), 1200))
         ]);
         if (refRes && "ok" in refRes && refRes.ok) {
-          const refJson: any = await refRes.json();
-          if (refJson?.success && refJson.nextRef) {
-            const srvNum = Number(refJson.nextNumber || 0);
-            const locMatch = onlineRefNo1.match(/(\d+)$/);
-            const locNum = locMatch ? parseInt(locMatch[1], 10) : 1;
-            if (srvNum > locNum) {
-              onlineRefNo1 = refJson.nextRef;
+          const ct = refRes.headers.get("content-type") || "";
+          if (ct.includes("application/json")) {
+            const refJson: any = await refRes.json();
+            if (refJson?.success && refJson.nextRef) {
+              const srvNum = Number(refJson.nextNumber || 0);
+              const locMatch = onlineRefNo1.match(/(\d+)$/);
+              const locNum = locMatch ? parseInt(locMatch[1], 10) : 1;
+              if (srvNum > locNum) {
+                onlineRefNo1 = refJson.nextRef;
+              }
             }
           }
         }
@@ -202,7 +205,7 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
         recordHighestOnlineEnquiryNumber(nextNum);
       }
     } else {
-      // 2. Campus Walk-in: Authoritative daily token S.No across Server API, Local Storage, and Firestore
+      // 2. Campus Walk-in: Authoritative daily token S.No across Server API, Local Storage, and Firestore atomic counter
       try {
         dailyTokenNo1 = await getNextDailyTokenNo(dmy, dateKey);
       } catch {
@@ -243,37 +246,70 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
       } : undefined
     };
 
-    // 1. Post to Server
+    // 1. Direct real-time Firebase Firestore save (with 1 retry) + bounded server API sync in parallel
+    let fsOk = false;
     let srvOk = false;
-    try {
-      const res = await fetch("/api/parent-self-entry", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(finalEntry1)
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && json.entry) {
-          srvOk = true;
-          if (json.entry.id) finalEntry1.id = json.entry.id;
-          if (enquiryType === "walkin" && json.entry.dailyTokenNo) {
-            finalEntry1.dailyTokenNo = json.entry.dailyTokenNo;
-            dailyTokenNo1 = json.entry.dailyTokenNo;
-          }
-          if (enquiryType === "online" && json.entry.onlineRefNo) {
-            finalEntry1.onlineRefNo = json.entry.onlineRefNo;
-            onlineRefNo1 = json.entry.onlineRefNo;
-            if (json.entry.siblingDetails?.onlineRefNo && finalEntry1.siblingDetails) {
-              finalEntry1.siblingDetails.onlineRefNo = json.entry.siblingDetails.onlineRefNo;
-              onlineRefNo2 = json.entry.siblingDetails.onlineRefNo;
+
+    const saveToCloud = async () => {
+      if (!isFirebaseConfigured()) return false;
+      try {
+        const ok = await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1);
+        if (ok) return true;
+        // Single quick retry on transient mobile network blip
+        await new Promise((r) => setTimeout(r, 400));
+        return await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1);
+      } catch (fErr) {
+        console.warn("Firestore parent entry save warning:", fErr);
+        return false;
+      }
+    };
+
+    const syncToServer = async () => {
+      try {
+        const res = await Promise.race([
+          fetch("/api/parent-self-entry", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(finalEntry1)
+          }),
+          new Promise<null>((r) => setTimeout(() => r(null), 2500))
+        ]);
+        if (res && "ok" in res && res.ok) {
+          const ct = res.headers.get("content-type") || "";
+          if (ct.includes("application/json")) {
+            const json = await res.json();
+            if (json.success && json.entry) {
+              srvOk = true;
+              let needsFirestoreAdjust = false;
+              if (enquiryType === "walkin" && json.entry.dailyTokenNo && Number(json.entry.dailyTokenNo) > Number(finalEntry1.dailyTokenNo || 0)) {
+                finalEntry1.dailyTokenNo = json.entry.dailyTokenNo;
+                dailyTokenNo1 = json.entry.dailyTokenNo;
+                needsFirestoreAdjust = true;
+              }
+              if (enquiryType === "online" && json.entry.onlineRefNo && json.entry.onlineRefNo !== finalEntry1.onlineRefNo) {
+                finalEntry1.onlineRefNo = json.entry.onlineRefNo;
+                onlineRefNo1 = json.entry.onlineRefNo;
+                needsFirestoreAdjust = true;
+                if (json.entry.siblingDetails?.onlineRefNo && finalEntry1.siblingDetails) {
+                  finalEntry1.siblingDetails.onlineRefNo = json.entry.siblingDetails.onlineRefNo;
+                  onlineRefNo2 = json.entry.siblingDetails.onlineRefNo;
+                }
+              }
+              if (needsFirestoreAdjust && isFirebaseConfigured()) {
+                await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1).catch(() => {});
+              }
             }
           }
         }
+      } catch (err) {
+        console.warn("Server parent entry post error:", err);
       }
-    } catch (err) {
-      console.warn("Server parent entry post error:", err);
-    }
+    };
+
+    const [cloudRes] = await Promise.all([saveToCloud(), syncToServer()]);
+    fsOk = cloudRes;
     setServerSyncSuccess(srvOk);
+    setCloudSyncSuccess(!isFirebaseConfigured() || fsOk);
 
     if (enquiryType === "online") {
       setAssignedOnlineRef(onlineRefNo1);
@@ -287,17 +323,6 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
       date: dmy,
       time: timeStr
     });
-
-    // 2. Direct real-time Firebase Firestore save so counsellor desk sees it immediately
-    let fsOk = false;
-    try {
-      if (isFirebaseConfigured()) {
-        fsOk = await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1);
-      }
-    } catch (fErr) {
-      console.warn("Firestore parent entry save warning:", fErr);
-    }
-    setCloudSyncSuccess(!isFirebaseConfigured() || fsOk);
 
     // 3. Save locally for instantaneous offline updates & cross-tab broadcast
     try {

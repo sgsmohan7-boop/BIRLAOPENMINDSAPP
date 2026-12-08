@@ -909,7 +909,7 @@ export async function purgeCollectionFromFirebase(collectionName: string) {
   }
 }
 
-// Calculate authoritative next daily token number across Server API (zero Firestore reads first!), Local Storage, and Firestore
+// Calculate authoritative next daily token number atomically across Local Storage, Server API, and Firestore
 export async function getNextDailyTokenNo(dmy: string, dateKey: string): Promise<number> {
   const tokenSet = new Set<number>();
 
@@ -933,11 +933,11 @@ export async function getNextDailyTokenNo(dmy: string, dateKey: string): Promise
     }
   } catch {}
 
-  // 2. Fast Server API endpoint queries (0 Firestore read cost)
+  // 2. Fast Server API endpoint queries (with short timeout so Vercel/offline doesn't stall)
   try {
     const [fastTokenRes, res] = await Promise.all([
       Promise.race([
-        fetch(`/api/parent-self-entry/next-token?date=${dmy}`),
+        fetch(`/api/parent-self-entry/next-token?date=${encodeURIComponent(dmy)}`),
         new Promise<null>((r) => setTimeout(() => r(null), 1500))
       ]),
       Promise.race([
@@ -945,46 +945,76 @@ export async function getNextDailyTokenNo(dmy: string, dateKey: string): Promise
         new Promise<null>((r) => setTimeout(() => r(null), 1500))
       ])
     ]);
-    if (fastTokenRes && 'json' in fastTokenRes) {
-      const data: any = await fastTokenRes.json();
-      if (data && data.success && typeof data.nextToken === "number" && data.nextToken > 1) {
-        tokenSet.add(data.nextToken - 1);
+    if (fastTokenRes && 'ok' in fastTokenRes && fastTokenRes.ok) {
+      const ct = fastTokenRes.headers.get("content-type") || "";
+      if (ct.includes("application/json")) {
+        const data: any = await fastTokenRes.json();
+        if (data && data.success && typeof data.nextToken === "number" && data.nextToken > 1) {
+          tokenSet.add(data.nextToken - 1);
+        }
       }
     }
-    if (res && 'json' in res) {
-      const data: any = await res.json();
-      if (data && data.success && Array.isArray(data.entries)) {
-        data.entries.forEach((e: any) => {
-          if (e.enquiryType === "online") return;
-          const itemDate = e.entryDate || (e.formattedDate ? e.formattedDate.split(" ")[0] : "");
-          if (itemDate === dmy || e.dateKey === dateKey) {
-            const num = Number(e.dailyTokenNo);
-            if (!isNaN(num) && num > 0) tokenSet.add(num);
-          }
-        });
+    if (res && 'ok' in res && res.ok) {
+      const ct = res.headers.get("content-type") || "";
+      if (ct.includes("application/json")) {
+        const data: any = await res.json();
+        if (data && data.success && Array.isArray(data.entries)) {
+          data.entries.forEach((e: any) => {
+            if (e.enquiryType === "online") return;
+            const itemDate = e.entryDate || (e.formattedDate ? e.formattedDate.split(" ")[0] : "");
+            if (itemDate === dmy || e.dateKey === dateKey) {
+              const num = Number(e.dailyTokenNo);
+              if (!isNaN(num) && num > 0) tokenSet.add(num);
+            }
+          });
+        }
       }
     }
   } catch {}
 
-  // 3. Firestore query (scoped strictly to today's dateKey; never blocks subsequent saveDocument write if 429)
+  // 3. Firestore query (checks BOTH dateKey and entryDate with generous 8s timeout) + Atomic Transaction Counter
   try {
     if (isFirebaseConfigured() && !isFirestoreReadQuotaExhausted()) {
       const colRef = collection(db, "parent_self_entries");
-      const todayQuery = query(colRef, where("dateKey", "==", dateKey));
-      const snapshot = await Promise.race([
-        getDocs(todayQuery),
-        new Promise<null>((r) => setTimeout(() => r(null), 2000))
+      const [byDateKeySnap, byDmySnap] = await Promise.race([
+        Promise.all([
+          getDocs(query(colRef, where("dateKey", "==", dateKey))).catch(() => null),
+          getDocs(query(colRef, where("entryDate", "==", dmy))).catch(() => null)
+        ]),
+        new Promise<[null, null]>((r) => setTimeout(() => r([null, null]), 8000))
       ]);
-      if (snapshot && 'forEach' in snapshot) {
-        snapshot.forEach((d) => {
+      const collectFromSnap = (snap: any) => {
+        if (!snap || !('forEach' in snap)) return;
+        snap.forEach((d: any) => {
           const e = d.data();
           if (e.enquiryType === "online") return;
-          const itemDate = e.entryDate || (e.formattedDate ? e.formattedDate.split(" ")[0] : "");
-          if (itemDate === dmy || e.dateKey === dateKey) {
-            const num = Number(e.dailyTokenNo);
-            if (!isNaN(num) && num > 0) tokenSet.add(num);
-          }
+          const num = Number(e.dailyTokenNo);
+          if (!isNaN(num) && num > 0) tokenSet.add(num);
         });
+      };
+      collectFromSnap(byDateKeySnap);
+      collectFromSnap(byDmySnap);
+
+      const floorMax = tokenSet.size > 0 ? Math.max(...Array.from(tokenSet)) : 0;
+      const counterDocId = `daily_token_${dateKey.replace(/[^0-9-]/g, "") || dmy.replace(/[^0-9-]/g, "")}`;
+      const counterRef = doc(db, "system_metadata", counterDocId);
+      const allocated = await Promise.race([
+        runTransaction(db, async (tx) => {
+          const snap = await tx.get(counterRef);
+          const remoteHigh = snap.exists() ? Number(snap.data()?.highestToken || 0) : 0;
+          const safeRemoteHigh = !isNaN(remoteHigh) && remoteHigh >= 0 && remoteHigh < 5000 ? remoteHigh : 0;
+          const nextNum = Math.max(safeRemoteHigh, floorMax) + 1;
+          tx.set(
+            counterRef,
+            { highestToken: nextNum, dateKey, entryDate: dmy, updatedAt: Date.now() },
+            { merge: true }
+          );
+          return nextNum;
+        }),
+        new Promise<null>((r) => setTimeout(() => r(null), 6000))
+      ]);
+      if (typeof allocated === "number" && allocated > 0) {
+        return allocated;
       }
     }
   } catch (err: any) {
@@ -996,6 +1026,99 @@ export async function getNextDailyTokenNo(dmy: string, dateKey: string): Promise
   const tokens = Array.from(tokenSet);
   if (tokens.length === 0) return 1;
   return Math.max(...tokens) + 1;
+}
+
+// Atomically claim a parent_self_entries token in Firestore, preventing simultaneous dual-counsellor claims
+export async function claimParentEntryInFirestore(
+  entryId: string,
+  fullEntry: any,
+  counsellorId: string,
+  counsellorName: string,
+  claimedAtIso: string
+): Promise<{ ok: boolean; conflictBy?: string }> {
+  if (!isFirebaseConfigured() || isFirestoreWriteQuotaExhausted()) {
+    return { ok: false };
+  }
+  const rawId = entryId && String(entryId).trim() ? String(entryId).trim() : "";
+  if (!rawId) return { ok: false };
+  const docId = rawId.replace(/\//g, "_");
+  const docRef = doc(db, "parent_self_entries", docId);
+  const normCid = counsellorId.trim().toLowerCase().replace(/-0+/g, "-");
+
+  try {
+    const txResult = await Promise.race([
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(docRef);
+        if (snap.exists()) {
+          const data = snap.data() || {};
+          const existingOwner = String(data.claimedBy || "").trim().toLowerCase().replace(/-0+/g, "-");
+          if (
+            (data.status === "claimed" || data.status === "completed") &&
+            existingOwner &&
+            existingOwner !== normCid
+          ) {
+            return { ok: false, conflictBy: String(data.claimedByName || data.claimedBy || "another counsellor") };
+          }
+          tx.update(docRef, {
+            status: "claimed",
+            claimedBy: counsellorId,
+            claimedByName: counsellorName,
+            claimedAt: claimedAtIso
+          });
+          return { ok: true };
+        } else if (
+          fullEntry &&
+          (fullEntry.studentName?.trim() || fullEntry.contactNo?.trim() || fullEntry.fatherName?.trim() || fullEntry.motherName?.trim())
+        ) {
+          tx.set(
+            docRef,
+            cleanForFirestore({
+              ...fullEntry,
+              status: "claimed",
+              claimedBy: counsellorId,
+              claimedByName: counsellorName,
+              claimedAt: claimedAtIso
+            }),
+            { merge: true }
+          );
+          return { ok: true };
+        }
+        return { ok: false };
+      }),
+      new Promise<null>((r) => setTimeout(() => r(null), 5000))
+    ]);
+
+    if (txResult) return txResult;
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      markWriteQuotaExhausted(60000);
+      return { ok: false };
+    }
+  }
+
+  // Fallback direct update / set if transaction timed out or failed transiently
+  const updated = await updateDocumentIfExists("parent_self_entries", rawId, {
+    status: "claimed",
+    claimedBy: counsellorId,
+    claimedByName: counsellorName,
+    claimedAt: claimedAtIso
+  });
+  if (updated) return { ok: true };
+
+  if (
+    fullEntry &&
+    (fullEntry.studentName?.trim() || fullEntry.contactNo?.trim() || fullEntry.fatherName?.trim() || fullEntry.motherName?.trim())
+  ) {
+    const saved = await saveDocument("parent_self_entries", rawId, {
+      ...fullEntry,
+      status: "claimed",
+      claimedBy: counsellorId,
+      claimedByName: counsellorName,
+      claimedAt: claimedAtIso
+    });
+    return { ok: saved };
+  }
+  return { ok: false };
 }
 
 // Bulk delete all documents from Core Collections

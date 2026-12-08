@@ -116,9 +116,13 @@ export default function ReceptionQueueModal({
     ? new Set<string>()
     : new Set(getDismissedParentEntryIds(currentCounsellorId));
 
+  const hasIdentity = (e: ParentSelfEntry) =>
+    Boolean(e && (e.studentName?.trim() || e.contactNo?.trim() || e.fatherName?.trim() || e.motherName?.trim()));
+
   const pendingList = [
     ...entries.filter(
       e =>
+        hasIdentity(e) &&
         (!e.status || e.status === "pending") &&
         e.enquiryType !== "online" &&
         !localDismissedSet.has(e.id) &&
@@ -135,7 +139,7 @@ export default function ReceptionQueueModal({
   });
 
   const allClaimedList = [
-    ...entries.filter(e => e.status === "claimed" && e.enquiryType !== "online")
+    ...entries.filter(e => hasIdentity(e) && e.status === "claimed" && e.enquiryType !== "online")
   ].sort((a, b) => {
     return new Date(b.claimedAt || b.submittedAt).getTime() - new Date(a.claimedAt || a.submittedAt).getTime();
   });
@@ -150,10 +154,10 @@ export default function ReceptionQueueModal({
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     return (
-      e.studentName.toLowerCase().includes(q) ||
+      (e.studentName && e.studentName.toLowerCase().includes(q)) ||
       (e.fatherName && e.fatherName.toLowerCase().includes(q)) ||
       (e.motherName && e.motherName.toLowerCase().includes(q)) ||
-      e.contactNo.includes(q) ||
+      (e.contactNo && e.contactNo.includes(q)) ||
       (e.applyingForClass && e.applyingForClass.toLowerCase().includes(q)) ||
       (e.dailyTokenNo && String(e.dailyTokenNo).includes(q))
     );

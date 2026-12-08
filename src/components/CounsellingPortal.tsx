@@ -121,7 +121,7 @@ import {
   deduplicateEnquiries
 } from "../utils/storage";
 import { deleteAudioRecordingBlob, findAudioRecordingBlob, formatAudioDuration, sanitizeAudioDuration, saveAudioRecordingBlob } from "../utils/audioStorage";
-import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, updateDocumentIfExists, deleteDocument, getNextDailyTokenNo, isFirestoreQuotaExhausted, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore } from "../utils/firebase";
+import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, updateDocumentIfExists, deleteDocument, getNextDailyTokenNo, isFirestoreQuotaExhausted, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore, claimParentEntryInFirestore } from "../utils/firebase";
 import { printOfficialAdmissionForm } from "../utils/printAdmissionForm";
 import { normalizeCounsellorIdentity } from "../utils/counsellorNormalizer";
 import { synthesizeAndMergeEnquiries, formatCanonicalEnquiryNo, extractEnquirySerialNum, isSameStudentRecord, compareEnquiriesBySerial } from "../utils/enquirySynthesis";
@@ -1030,7 +1030,7 @@ export default function CounsellingPortal({
     const globalDismissedSet = new Set(getDismissedParentEntryIds());
 
     localItems.forEach(localEntry => {
-      if (!localEntry || !localEntry.id) return;
+      if (!localEntry || !localEntry.id || !hasValidParentIdentity(localEntry)) return;
       const effectiveLocal: ParentSelfEntry = globalDismissedSet.has(localEntry.id)
         ? { ...localEntry, status: "dismissed" }
         : localEntry;
@@ -1038,7 +1038,7 @@ export default function CounsellingPortal({
       const localRank = getParentEntryStatusRank(effectiveLocal.status);
       const cloudRank = getParentEntryStatusRank(cloudEntry?.status);
 
-      if (cloudEntry && localRank > cloudRank) {
+      if ((!cloudEntry && effectiveLocal.status !== "dismissed") || (cloudEntry && localRank > cloudRank)) {
         const sig = `${effectiveLocal.id}:${effectiveLocal.status || "pending"}`;
         if (!backfilledParentEntriesRef.current.has(sig)) {
           backfilledParentEntriesRef.current.add(sig);
@@ -1368,7 +1368,7 @@ export default function CounsellingPortal({
     const useLocalDismissFallback = !firestoreParentsSyncedRef.current;
     const dismissedSet = useLocalDismissFallback ? new Set(getDismissedParentEntryIds(counsellorId)) : new Set<string>();
     return (parentSelfEntries || [])
-      .filter(e => (!e.status || e.status === "pending") && e.enquiryType !== "online" && !dismissedSet.has(e.id) && !isSkippedForCounsellor(e, counsellorId))
+      .filter(e => hasValidParentIdentity(e) && (!e.status || e.status === "pending") && e.enquiryType !== "online" && !dismissedSet.has(e.id) && !isSkippedForCounsellor(e, counsellorId))
       .sort((a, b) => {
         const aDate = a.dateKey || a.entryDate || (a.formattedDate ? a.formattedDate.split(" ")[0] : "");
         const bDate = b.dateKey || b.entryDate || (b.formattedDate ? b.formattedDate.split(" ")[0] : "");
@@ -1385,7 +1385,7 @@ export default function CounsellingPortal({
     const useLocalDismissFallback = !firestoreParentsSyncedRef.current;
     const dismissedSet = useLocalDismissFallback ? new Set(getDismissedParentEntryIds(counsellorId)) : new Set<string>();
     return (parentSelfEntries || [])
-      .filter(e => e.status === "pending" && e.enquiryType === "online" && !dismissedSet.has(e.id) && !isSkippedForCounsellor(e, counsellorId))
+      .filter(e => hasValidParentIdentity(e) && e.status === "pending" && e.enquiryType === "online" && !dismissedSet.has(e.id) && !isSkippedForCounsellor(e, counsellorId))
       .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
   }, [parentSelfEntries, activeCounsellor, counsellorDismissVersion]);
 
@@ -1477,7 +1477,7 @@ export default function CounsellingPortal({
 
   const claimedParentEntries = useMemo(() => {
     return (parentSelfEntries || []).filter(e => {
-      if (e.status !== "claimed") return false;
+      if (!hasValidParentIdentity(e) || e.status !== "claimed") return false;
       if (userRole === "Counsellor" && activeCounsellor) {
         const normC = (e.claimedBy || "").trim().toLowerCase().replace("-0", "-");
         const normA = (activeCounsellor.id || "").trim().toLowerCase().replace("-0", "-");
@@ -1520,7 +1520,7 @@ export default function CounsellingPortal({
       const belongsToMe = !draftOwnerKey || draftOwnerKey === myKey;
       const draftEntry: ParentSelfEntry | undefined = activeDraft.entry;
 
-      if (belongsToMe && draftEntry && draftEntry.id) {
+      if (belongsToMe && draftEntry && draftEntry.id && hasValidParentIdentity(draftEntry)) {
         const liveMatch = parentSelfEntries.find(e => e.id === draftEntry.id);
         const isStillClaimed = !liveMatch || liveMatch.status === "claimed";
         if (isStillClaimed) {
@@ -1548,7 +1548,7 @@ export default function CounsellingPortal({
 
     // 2. Fallback: Check today's cloud/server-synced entries currently marked as "claimed" by this counsellor
     const liveClaimedToday = (parentSelfEntries || []).find(e => {
-      if (e.status !== "claimed") return false;
+      if (!hasValidParentIdentity(e) || e.status !== "claimed") return false;
       if (!isEntryToday(e)) return false;
       const ownerKey = normClaimCounsellorKey(e.claimedBy);
       return Boolean(ownerKey && ownerKey === myKey);
@@ -1991,12 +1991,22 @@ export default function CounsellingPortal({
 
   const handleClaimAndAutoFill = async (entry: ParentSelfEntry) => {
     if (isClaimingTokenRef.current) return;
+    if (!hasValidParentIdentity(entry)) {
+      alert("⚠️ This token card has incomplete parent/student details and cannot be claimed.");
+      return;
+    }
     const currentCounsellorId = activeCounsellor ? activeCounsellor.id : "COUNSELLOR-01";
     const currentCounsellorName = activeCounsellor ? activeCounsellor.name : "Admissions Counsellor";
+    const normCurrentCid = normClaimCounsellorKey(currentCounsellorId);
 
     // Guard 1: Prevent claiming if another counsellor has already claimed this token
     const liveCheck = parentSelfEntries.find(e => e.id === entry.id);
-    if (liveCheck && (liveCheck.status === "claimed" || liveCheck.claimedBy) && liveCheck.claimedBy !== currentCounsellorId) {
+    if (
+      liveCheck &&
+      (liveCheck.status === "claimed" || liveCheck.status === "completed") &&
+      liveCheck.claimedBy &&
+      normClaimCounsellorKey(liveCheck.claimedBy) !== normCurrentCid
+    ) {
       alert(`⚠️ Token #${entry.dailyTokenNo || entry.id} has already been claimed by ${liveCheck.claimedByName || liveCheck.claimedBy}! Two counsellors cannot claim the same parent token simultaneously.`);
       return;
     }
@@ -2019,50 +2029,66 @@ export default function CounsellingPortal({
 
     isClaimingTokenRef.current = true;
     try {
+    const claimIso = new Date().toISOString();
 
-    // Mark claimed
+    // Update Firestore atomically first so two counsellors never claim the same token simultaneously
+    if (isFirebaseConfigured()) {
+      const claimRes = await claimParentEntryInFirestore(
+        entry.id,
+        entry,
+        currentCounsellorId,
+        currentCounsellorName,
+        claimIso
+      );
+      if (claimRes.conflictBy) {
+        const conflicted = parentSelfEntries.map(e => e.id === entry.id ? {
+          ...e,
+          status: "claimed" as const,
+          claimedByName: claimRes.conflictBy
+        } : e);
+        setParentSelfEntries(conflicted);
+        saveParentSelfEntries(conflicted);
+        alert(`⚠️ Token #${entry.dailyTokenNo || entry.id} was just claimed by ${claimRes.conflictBy}!`);
+        return;
+      }
+    }
+
+    // Mark claimed in local state
     const updatedEntries = parentSelfEntries.map(e => e.id === entry.id ? {
       ...e,
       status: "claimed" as const,
       claimedBy: currentCounsellorId,
       claimedByName: currentCounsellorName,
-      claimedAt: new Date().toISOString()
+      claimedAt: claimIso
     } : e);
 
     setParentSelfEntries(updatedEntries);
     saveParentSelfEntries(updatedEntries);
     notifyParentEntriesChanged(updatedEntries);
 
-    // Update Firestore so other counsellors immediately see this parent is claimed
     try {
-      await updateDocumentIfExists("parent_self_entries", entry.id, {
-        status: "claimed",
-        claimedBy: currentCounsellorId,
-        claimedByName: currentCounsellorName,
-        claimedAt: new Date().toISOString()
-      });
+      await Promise.race([
+        fetch("/api/parent-self-entry/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: entry.id,
+            counsellorId: currentCounsellorId,
+            counsellorName: currentCounsellorName
+          })
+        }),
+        new Promise<null>((r) => setTimeout(() => r(null), 2000))
+      ]);
     } catch {}
 
-    try {
-      await fetch("/api/parent-self-entry/claim", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: entry.id,
-          counsellorId: currentCounsellorId,
-          counsellorName: currentCounsellorName
-        })
-      });
-    } catch {}
-
-    // If this entry already has an active or saved draft with filled fields or recorded audio, restore it seamlessly
+    // If this exact entry already has an active/saved draft or existing enquiry row, restore it without creating duplicates
     let existingSavedDraft: any = null;
     try {
-      const myCid = (activeCounsellor?.id || "").toLowerCase();
+      const myCid = normClaimCounsellorKey(activeCounsellor?.id);
       if (
         activeDraft &&
-        (!activeDraft.counsellorId || !myCid || String(activeDraft.counsellorId).toLowerCase() === myCid) &&
-        (activeDraft?.entry?.id === entry.id || activeDraft?.formData?.studentName?.toLowerCase() === entry.studentName.toLowerCase())
+        (!activeDraft.counsellorId || !myCid || normClaimCounsellorKey(activeDraft.counsellorId) === myCid) &&
+        (activeDraft?.entry?.id === entry.id || activeDraft?.formData?.sourceParentEntryId === entry.id)
       ) {
         existingSavedDraft = activeDraft;
       } else {
@@ -2070,8 +2096,8 @@ export default function CounsellingPortal({
         if (rawDraft) {
           const parsed = JSON.parse(rawDraft);
           if (
-            (!parsed?.counsellorId || !myCid || String(parsed.counsellorId).toLowerCase() === myCid) &&
-            (parsed?.entry?.id === entry.id || parsed?.formData?.studentName?.toLowerCase() === entry.studentName.toLowerCase())
+            (!parsed?.counsellorId || !myCid || normClaimCounsellorKey(parsed.counsellorId) === myCid) &&
+            (parsed?.entry?.id === entry.id || parsed?.formData?.sourceParentEntryId === entry.id)
           ) {
             existingSavedDraft = parsed;
           }
@@ -2098,6 +2124,30 @@ export default function CounsellingPortal({
       setSelectedEnquiry(null);
       setActiveView("form");
       setDeleteToast(`✓ Resumed draft for ${entry.studentName} with preserved audio recording & notes.`);
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
+
+    // Reopen existing enquiry row if this token was already claimed earlier in this session/cloud
+    const existingEnquiryForToken = safeEnquiries.find(
+      enq => enq.sourceParentEntryId === entry.id && !String(enq.id || "").startsWith("__pse-")
+    );
+    if (existingEnquiryForToken) {
+      setFormData(existingEnquiryForToken);
+      setSiblingFormData(null);
+      setIsJointSiblingMode(false);
+      setLinkedSiblingTokens([]);
+      const resumedDraftObj = {
+        counsellorId: currentCounsellorId,
+        formData: existingEnquiryForToken,
+        entry,
+        claimedAt: claimIso
+      };
+      try { localStorage.setItem("bomis_counsellor_active_draft", JSON.stringify(resumedDraftObj)); } catch {}
+      setActiveDraft(resumedDraftObj);
+      setSelectedEnquiry(null);
+      setActiveView("form");
+      setDeleteToast(`✓ Reopened claimed form ${existingEnquiryForToken.enquiryNo} for ${entry.studentName}.`);
       setTimeout(() => setDeleteToast(null), 3500);
       return;
     }
@@ -2438,18 +2488,8 @@ export default function CounsellingPortal({
     try {
       if (isFirebaseConfigured()) {
         await Promise.all([
-          updateDocumentIfExists("parent_self_entries", entry1.id, {
-            status: "claimed",
-            claimedBy: currentCounsellorId,
-            claimedByName: currentCounsellorName,
-            claimedAt: claimTime
-          }),
-          updateDocumentIfExists("parent_self_entries", entry2.id, {
-            status: "claimed",
-            claimedBy: currentCounsellorId,
-            claimedByName: currentCounsellorName,
-            claimedAt: claimTime
-          })
+          claimParentEntryInFirestore(entry1.id, entry1, currentCounsellorId, currentCounsellorName, claimTime),
+          claimParentEntryInFirestore(entry2.id, entry2, currentCounsellorId, currentCounsellorName, claimTime)
         ]);
       }
     } catch {}
@@ -4022,16 +4062,27 @@ export default function CounsellingPortal({
     notifyParentEntriesChanged(updatedParentSelfEntries);
 
     // Sync completion to Firestore & Server API for all matched claimed tokens
+    const completionWrites: Promise<any>[] = [];
     for (const cid of matchedIdsToSync) {
-      try {
-        updateDocumentIfExists("parent_self_entries", cid, {
-          status: "completed",
-          completedEnquiryNo: updated.enquiryNo,
-          completedAt: completedAtIso,
-          completedBy: assignedCounsellorId,
-          completedByName: assignedCounsellorName
-        });
-      } catch {}
+      const matchedEntry = updatedParentSelfEntries.find(x => x.id === cid);
+      const completionPayload = {
+        status: "completed" as const,
+        completedEnquiryNo: updated.enquiryNo,
+        completedAt: completedAtIso,
+        completedBy: assignedCounsellorId,
+        completedByName: assignedCounsellorName
+      };
+      if (isFirebaseConfigured()) {
+        completionWrites.push(
+          updateDocumentIfExists("parent_self_entries", cid, completionPayload)
+            .then(async (ok) => {
+              if (!ok && matchedEntry && hasValidParentIdentity(matchedEntry)) {
+                await saveDocument("parent_self_entries", cid, { ...matchedEntry, ...completionPayload });
+              }
+            })
+            .catch(() => {})
+        );
+      }
       try {
         fetch("/api/parent-self-entry", {
           method: "POST",
@@ -4040,14 +4091,13 @@ export default function CounsellingPortal({
             id: cid,
             studentName: updated.studentName,
             contactNo: updated.contactNo,
-            status: "completed",
-            completedEnquiryNo: updated.enquiryNo,
-            completedAt: completedAtIso,
-            completedBy: assignedCounsellorId,
-            completedByName: assignedCounsellorName
+            ...completionPayload
           })
         }).catch(() => {});
       } catch {}
+    }
+    if (completionWrites.length > 0) {
+      Promise.all(completionWrites).catch(() => {});
     }
 
     try { localStorage.removeItem("bomis_counsellor_active_draft"); } catch {}

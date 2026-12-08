@@ -240,11 +240,10 @@ export default function ParentKioskView({
 
     setIsSubmitting(true);
     const now = new Date();
-    const dmy = now.toLocaleDateString("en-GB").replace(/\//g, "-");
-    const dateKey = now.toISOString().split("T")[0]; // YYYY-MM-DD
+    const dmy = `${String(now.getDate()).padStart(2, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}-${now.getFullYear()}`;
+    const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const id1 = `PSE-${now.getFullYear()}-${Math.floor(100 + Math.random() * 900)}-${Date.now()}`;
-    const id2 = `PSE-${now.getFullYear()}-${Math.floor(100 + Math.random() * 900)}-${Date.now() + 1}`;
 
     // Calculate daily token S.No (1, 2, 3...) resetting daily each morning across all devices/networks
     let dailyTokenNo1 = 1;
@@ -253,7 +252,6 @@ export default function ParentKioskView({
     } catch {
       dailyTokenNo1 = 1;
     }
-    const dailyTokenNo2 = dailyTokenNo1 + 1;
 
     let finalEntry1: ParentSelfEntry = {
       id: id1,
@@ -285,28 +283,55 @@ export default function ParentKioskView({
       } : undefined
     };
 
-    // 1. Post to 24/7 server endpoint to get server-verified unique daily token number
+    // 1. Direct real-time Firebase Firestore save + bounded server API sync in parallel
     let srvOk = false;
-    try {
-      const serverRes = await fetch("/api/parent-self-entry", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(finalEntry1)
-      });
-      if (serverRes.ok) {
-        const resData = await serverRes.json();
-        if (resData && resData.success) {
-          srvOk = true;
-          if (resData.entry && resData.entry.dailyTokenNo) {
-            finalEntry1.dailyTokenNo = resData.entry.dailyTokenNo;
-            dailyTokenNo1 = resData.entry.dailyTokenNo;
+    const saveToCloud = async () => {
+      if (!isFirebaseConfigured()) return false;
+      try {
+        const ok = await saveDocument("parent_self_entries", id1, finalEntry1);
+        if (ok) return true;
+        await new Promise((r) => setTimeout(r, 400));
+        return await saveDocument("parent_self_entries", id1, finalEntry1);
+      } catch (fErr) {
+        console.warn("Firestore parent entry save warning:", fErr);
+        return false;
+      }
+    };
+
+    const syncToServer = async () => {
+      try {
+        const serverRes = await Promise.race([
+          fetch("/api/parent-self-entry", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(finalEntry1)
+          }),
+          new Promise<null>((r) => setTimeout(() => r(null), 2500))
+        ]);
+        if (serverRes && "ok" in serverRes && serverRes.ok) {
+          const ct = serverRes.headers.get("content-type") || "";
+          if (ct.includes("application/json")) {
+            const resData = await serverRes.json();
+            if (resData && resData.success) {
+              srvOk = true;
+              if (resData.entry && resData.entry.dailyTokenNo && Number(resData.entry.dailyTokenNo) > Number(finalEntry1.dailyTokenNo || 0)) {
+                finalEntry1.dailyTokenNo = resData.entry.dailyTokenNo;
+                dailyTokenNo1 = resData.entry.dailyTokenNo;
+                if (isFirebaseConfigured()) {
+                  await saveDocument("parent_self_entries", id1, finalEntry1).catch(() => {});
+                }
+              }
+            }
           }
         }
+      } catch (err) {
+        console.warn("Server parent-self-entry post warning:", err);
       }
-    } catch (err) {
-      console.warn("Server parent-self-entry post warning:", err);
-    }
+    };
+
+    const [fsOk] = await Promise.all([saveToCloud(), syncToServer()]);
     setServerSyncSuccess(srvOk);
+    setCloudSyncSuccess(!isFirebaseConfigured() || fsOk);
 
     setAssignedToken(dailyTokenNo1);
     setSiblingAssignedToken(hasSibling && siblingName.trim() ? dailyTokenNo1 : null);
@@ -315,17 +340,6 @@ export default function ParentKioskView({
       date: dmy,
       time: timeStr
     });
-
-    // 2. Direct real-time Firebase Firestore save so counsellor sees it immediately
-    let fsOk = false;
-    try {
-      if (isFirebaseConfigured()) {
-        fsOk = await saveDocument("parent_self_entries", id1, finalEntry1);
-      }
-    } catch (fErr) {
-      console.warn("Firestore parent entry save warning:", fErr);
-    }
-    setCloudSyncSuccess(!isFirebaseConfigured() || fsOk);
 
     // 3. Save locally in BOTH keys for instantaneous offline reactivity across portals
     try {
