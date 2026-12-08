@@ -10,7 +10,8 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "node scripts/patch-firestore.cjs && vite build",
+    "build": "node scripts/verify-core-flows.cjs && node scripts/patch-firestore.cjs && vite build",
+    "verify": "node scripts/verify-core-flows.cjs",
     "postinstall": "node scripts/patch-firestore.cjs",
     "start": "node server.ts",
     "lint": "tsc --noEmit"
