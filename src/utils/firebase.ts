@@ -27,6 +27,7 @@ import {
   enableNetwork,
   query,
   where,
+  limit,
   runTransaction
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
@@ -163,7 +164,7 @@ export async function signInWithGoogle(): Promise<FirebaseUser | null> {
 // Email and Password Login
 export async function getUserIAMRole(email: string): Promise<string> {
   try {
-    const metaDoc = await getDocFromServer(doc(db, "system_metadata", "access_control"));
+    const metaDoc = await getDoc(doc(db, "system_metadata", "access_control"));
     if (metaDoc.exists()) {
       const data = metaDoc.data();
       if (data.allowedUsers && Array.isArray(data.allowedUsers)) {
@@ -184,7 +185,7 @@ export async function loginWithEmail(email: string, password: string): Promise<F
   
   // Custom Hook: Check if access is restricted to specific emails
   try {
-    const metaDoc = await getDocFromServer(doc(db, "system_metadata", "access_control"));
+    const metaDoc = await getDoc(doc(db, "system_metadata", "access_control"));
     if (metaDoc.exists()) {
       const data = metaDoc.data();
       if (data.isRestricted) {
@@ -314,24 +315,8 @@ const READ_QUOTA_BACKOFF_KEY = "sgs_firestore_read_backoff_until";
 const LEGACY_QUOTA_STORAGE_KEY = "sgs_firestore_quota_exhausted";
 const LEGACY_QUOTA_PROJECT_KEY = "sgs_firestore_quota_project";
 
-function readPersistedReadBackoff(): number {
-  if (typeof window === "undefined") return 0;
-  try {
-    const raw = sessionStorage.getItem(READ_QUOTA_BACKOFF_KEY);
-    if (!raw) return 0;
-    const ts = parseInt(raw, 10);
-    if (!isNaN(ts) && ts > Date.now()) {
-      // Cap persisted backoff to max 10 minutes
-      return Math.min(ts, Date.now() + 600000);
-    }
-    sessionStorage.removeItem(READ_QUOTA_BACKOFF_KEY);
-  } catch {}
-  return 0;
-}
-
-// Separate in-memory/session READ vs WRITE quota backoffs.
-// CRITICAL: Exhausting Firebase Spark's 50k/day READ limit must NEVER block WRITES (parent QR form submissions, counsellor saves).
-let transientReadBackoffUntil = readPersistedReadBackoff();
+// Short in-memory backoffs only for background listener reconnects (never persisted across reloads and never blocks interactive tokens/claims/tickets)
+let transientReadBackoffUntil = 0;
 let transientWriteBackoffUntil = 0;
 
 function isQuotaError(error: any): boolean {
@@ -346,9 +331,10 @@ function isQuotaError(error: any): boolean {
   );
 }
 
-// Clean up legacy localStorage pause flags on load and keep network enabled
+// Clean up any legacy pause flags on load and keep network enabled
 if (typeof window !== "undefined") {
   try {
+    sessionStorage.removeItem(READ_QUOTA_BACKOFF_KEY);
     sessionStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
     localStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
     sessionStorage.removeItem(LEGACY_QUOTA_PROJECT_KEY);
@@ -364,9 +350,6 @@ export function getFirestoreUpgradeUrl(): string {
 export function isFirestoreReadQuotaExhausted(): boolean {
   if (transientReadBackoffUntil > 0 && Date.now() >= transientReadBackoffUntil) {
     transientReadBackoffUntil = 0;
-    if (typeof window !== "undefined") {
-      try { sessionStorage.removeItem(READ_QUOTA_BACKOFF_KEY); } catch {}
-    }
   }
   return transientReadBackoffUntil > Date.now();
 }
@@ -400,23 +383,22 @@ export function clearQuotaExhausted() {
   }
 }
 
-export function markQuotaExhausted(durationMs = 300000) {
-  // Calm read-only backoff (default 5 minutes; listeners use 10 minutes) so we don't spam exhausted quota,
-  // while leaving WRITES & Express Server sync completely active.
-  const nextUntil = Date.now() + durationMs;
+export function markQuotaExhausted(durationMs = 30000) {
+  const cappedDuration = Math.min(durationMs, 45000);
+  const nextUntil = Date.now() + cappedDuration;
   if (nextUntil > transientReadBackoffUntil) {
     transientReadBackoffUntil = nextUntil;
     if (typeof window !== "undefined") {
       try {
-        sessionStorage.setItem(READ_QUOTA_BACKOFF_KEY, String(transientReadBackoffUntil));
         window.dispatchEvent(new CustomEvent("firestore-quota-exhausted"));
       } catch {}
     }
   }
 }
 
-export function markWriteQuotaExhausted(durationMs = 60000) {
-  const nextUntil = Date.now() + durationMs;
+export function markWriteQuotaExhausted(durationMs = 15000) {
+  const cappedDuration = Math.min(durationMs, 30000);
+  const nextUntil = Date.now() + cappedDuration;
   if (nextUntil > transientWriteBackoffUntil) {
     transientWriteBackoffUntil = nextUntil;
   }
@@ -525,8 +507,7 @@ export function syncCollection<T>(
         const isQuota = isQuotaError(error);
 
         if (isQuota) {
-          // Calm 10-minute read backoff on daily quota exhaustion instead of hammering every 20s
-          markQuotaExhausted(600000);
+          markQuotaExhausted(45000);
         }
         if (latest.unsub) {
           try {
@@ -534,7 +515,7 @@ export function syncCollection<T>(
           } catch {}
           latest.unsub = null;
         }
-        scheduleReconnect(isQuota ? 600000 : 30000);
+        scheduleReconnect(isQuota ? 45000 : 20000);
       }
     );
   };
@@ -558,6 +539,80 @@ export function syncCollection<T>(
         } catch {}
         current.unsub = null;
       }
+    }
+  };
+}
+
+// Single-document real-time listener (prevents collection-wide snapshot broadcasts when sibling counter docs change)
+export function syncDocument<T>(
+  collectionName: string,
+  docId: string,
+  onUpdate: (data: (T & { id: string }) | null, meta?: CollectionSyncMeta) => void
+): () => void {
+  if (!isFirebaseConfigured() || !isAllowedFirestoreCollection(collectionName) || !docId) {
+    return () => {};
+  }
+  let unsub: (() => void) | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const attach = () => {
+    if (disposed || unsub) return;
+    if (isFirestoreReadQuotaExhausted()) {
+      const waitMs = Math.max(10000, transientReadBackoffUntil - Date.now() + 500);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        attach();
+      }, waitMs);
+      return;
+    }
+
+    const ref = doc(db, collectionName, docId);
+    unsub = onSnapshot(
+      ref,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        if (disposed) return;
+        clearQuotaExhausted();
+        const meta: CollectionSyncMeta = {
+          fromCache: Boolean(snapshot.metadata?.fromCache),
+          hasPendingWrites: Boolean(snapshot.metadata?.hasPendingWrites)
+        };
+        if (snapshot.exists()) {
+          onUpdate({ id: snapshot.id, ...(snapshot.data() as any) }, meta);
+        } else {
+          onUpdate(null, meta);
+        }
+      },
+      (error) => {
+        if (disposed) return;
+        const isQuota = isQuotaError(error);
+        if (isQuota) {
+          markQuotaExhausted(45000);
+        }
+        if (unsub) {
+          try { unsub(); } catch {}
+          unsub = null;
+        }
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          attach();
+        }, isQuota ? 45000 : 20000);
+      }
+    );
+  };
+
+  attach();
+
+  return () => {
+    disposed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (unsub) {
+      try { unsub(); } catch {}
+      unsub = null;
     }
   };
 }
@@ -598,7 +653,7 @@ export async function reserveNextEnquiryNoFromFirestore(
     } catch {}
   }
 
-  if (isFirebaseConfigured() && !isFirestoreReadQuotaExhausted()) {
+  if (isFirebaseConfigured()) {
     try {
       const counterRef = doc(db, "system_metadata", "enq_counter");
       const allocated = await Promise.race([
@@ -614,19 +669,78 @@ export async function reserveNextEnquiryNoFromFirestore(
           );
           return nextNum;
         }),
-        new Promise<null>((r) => setTimeout(() => r(null), 2500))
+        new Promise<null>((r) => setTimeout(() => r(null), 5000))
       ]);
       if (typeof allocated === "number" && allocated > 0) {
         return formatCanonicalEnquiryNo(allocated, year);
       }
     } catch (err: any) {
       if (isQuotaError(err)) {
-        markQuotaExhausted(300000);
+        markQuotaExhausted(30000);
       }
     }
   }
 
   return formatCanonicalEnquiryNo(localFloorMax + 1, year);
+}
+
+/**
+ * Ensures Firestore system_metadata/enq_counter never lags behind a locally/server-allocated serial.
+ */
+export async function syncEnquiryCounterFloorToFirestore(minSerial: number): Promise<void> {
+  if (!isFirebaseConfigured() || !Number.isFinite(minSerial) || minSerial <= 0 || minSerial >= 50000) return;
+  try {
+    const year = new Date().getFullYear();
+    const counterRef = doc(db, "system_metadata", "enq_counter");
+    await Promise.race([
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(counterRef);
+        const remoteHigh = snap.exists() ? Number(snap.data()?.highestIssued || 0) : 0;
+        const safeRemote = !isNaN(remoteHigh) && remoteHigh < 50000 ? remoteHigh : 0;
+        if (minSerial > safeRemote) {
+          tx.set(counterRef, { highestIssued: minSerial, year, updatedAt: Date.now() }, { merge: true });
+        }
+      }),
+      new Promise<null>((r) => setTimeout(() => r(null), 3500))
+    ]);
+  } catch {}
+}
+
+/**
+ * Atomically allocate next IT Helpdesk ticket ID (BI-TKT-XX) via system_metadata/ticket_counter
+ * so Teachers and IT Admins never generate colliding ticket numbers across devices.
+ */
+export async function reserveNextTicketIdFromFirestore(tickets: Ticket[], history: Ticket[]): Promise<string> {
+  let localFloorMax = 0;
+  [...(tickets || []), ...(history || [])].forEach((t) => {
+    const match = String(t?.id || "").match(/\d+/);
+    if (match) {
+      const n = parseInt(match[0], 10);
+      if (!isNaN(n) && n < 50000 && n > localFloorMax) localFloorMax = n;
+    }
+  });
+
+  if (isFirebaseConfigured()) {
+    try {
+      const counterRef = doc(db, "system_metadata", "ticket_counter");
+      const allocated = await Promise.race([
+        runTransaction(db, async (tx) => {
+          const snap = await tx.get(counterRef);
+          const remoteHigh = snap.exists() ? Number(snap.data()?.highestIssued || 0) : 0;
+          const safeRemote = !isNaN(remoteHigh) && remoteHigh >= 0 && remoteHigh < 50000 ? remoteHigh : 0;
+          const nextNum = Math.max(safeRemote, localFloorMax) + 1;
+          tx.set(counterRef, { highestIssued: nextNum, updatedAt: Date.now() }, { merge: true });
+          return nextNum;
+        }),
+        new Promise<null>((r) => setTimeout(() => r(null), 4000))
+      ]);
+      if (typeof allocated === "number" && allocated > 0) {
+        return `BI-TKT-${String(allocated).padStart(2, "0")}`;
+      }
+    } catch {}
+  }
+
+  return `BI-TKT-${String(localFloorMax + 1).padStart(2, "0")}`;
 }
 
 // Clean undefined values so Firestore setDoc never throws 'Unsupported field value: undefined'
@@ -697,7 +811,7 @@ const recentServerFetchCache = new Map<string, { ts: number; data: any[] }>();
 // Fetch documents from Firestore (forceRetry = true bypasses IndexedDB local cache and queries live server, deduplicated within 5s)
 export async function fetchCollectionDocs<T>(collectionName: string, forceRetry = false): Promise<T[] | null> {
   if (!isFirebaseConfigured()) return null;
-  if (isFirestoreReadQuotaExhausted()) return null;
+  if (!forceRetry && isFirestoreReadQuotaExhausted()) return null;
 
   if (forceRetry) {
     const recent = recentServerFetchCache.get(collectionName);
@@ -972,60 +1086,98 @@ export async function getNextDailyTokenNo(dmy: string, dateKey: string): Promise
     }
   } catch {}
 
-  // 3. Firestore query (checks BOTH dateKey and entryDate with generous 8s timeout) + Atomic Transaction Counter
+  // 3. Quota-efficient Atomic Counter FIRST (1 read unit per walk-in); only scan today's entries once if counter doesn't exist yet
   try {
-    if (isFirebaseConfigured() && !isFirestoreReadQuotaExhausted()) {
-      const colRef = collection(db, "parent_self_entries");
-      const [byDateKeySnap, byDmySnap] = await Promise.race([
-        Promise.all([
-          getDocs(query(colRef, where("dateKey", "==", dateKey))).catch(() => null),
-          getDocs(query(colRef, where("entryDate", "==", dmy))).catch(() => null)
-        ]),
-        new Promise<[null, null]>((r) => setTimeout(() => r([null, null]), 8000))
-      ]);
-      const collectFromSnap = (snap: any) => {
-        if (!snap || !('forEach' in snap)) return;
-        snap.forEach((d: any) => {
-          const e = d.data();
-          if (e.enquiryType === "online") return;
-          const num = Number(e.dailyTokenNo);
-          if (!isNaN(num) && num > 0) tokenSet.add(num);
-        });
-      };
-      collectFromSnap(byDateKeySnap);
-      collectFromSnap(byDmySnap);
-
-      const floorMax = tokenSet.size > 0 ? Math.max(...Array.from(tokenSet)) : 0;
+    if (isFirebaseConfigured()) {
       const counterDocId = `daily_token_${dateKey.replace(/[^0-9-]/g, "") || dmy.replace(/[^0-9-]/g, "")}`;
       const counterRef = doc(db, "system_metadata", counterDocId);
-      const allocated = await Promise.race([
-        runTransaction(db, async (tx) => {
-          const snap = await tx.get(counterRef);
-          const remoteHigh = snap.exists() ? Number(snap.data()?.highestToken || 0) : 0;
-          const safeRemoteHigh = !isNaN(remoteHigh) && remoteHigh >= 0 && remoteHigh < 5000 ? remoteHigh : 0;
-          const nextNum = Math.max(safeRemoteHigh, floorMax) + 1;
-          tx.set(
-            counterRef,
-            { highestToken: nextNum, dateKey, entryDate: dmy, updatedAt: Date.now() },
-            { merge: true }
-          );
-          return nextNum;
-        }),
-        new Promise<null>((r) => setTimeout(() => r(null), 6000))
-      ]);
-      if (typeof allocated === "number" && allocated > 0) {
-        return allocated;
+      let floorMax = tokenSet.size > 0 ? Math.max(...Array.from(tokenSet)) : 0;
+
+      const tryAtomicAllocate = async (seedIfMissing: boolean): Promise<{ allocated: number | null; needsSeed: boolean }> => {
+        const res = await Promise.race([
+          runTransaction(db, async (tx) => {
+            const snap = await tx.get(counterRef);
+            if (!snap.exists() && !seedIfMissing) {
+              return { allocated: null, needsSeed: true };
+            }
+            const remoteHigh = snap.exists() ? Number(snap.data()?.highestToken || 0) : 0;
+            const safeRemoteHigh = !isNaN(remoteHigh) && remoteHigh >= 0 && remoteHigh < 5000 ? remoteHigh : 0;
+            const nextNum = Math.max(safeRemoteHigh, floorMax) + 1;
+            tx.set(
+              counterRef,
+              { highestToken: nextNum, dateKey, entryDate: dmy, updatedAt: Date.now() },
+              { merge: true }
+            );
+            return { allocated: nextNum, needsSeed: false };
+          }),
+          new Promise<null>((r) => setTimeout(() => r(null), 5000))
+        ]);
+        return res || { allocated: null, needsSeed: false };
+      };
+
+      const firstPass = await tryAtomicAllocate(false);
+      if (typeof firstPass.allocated === "number" && firstPass.allocated > 0) {
+        return firstPass.allocated;
+      }
+
+      if (firstPass.needsSeed) {
+        const colRef = collection(db, "parent_self_entries");
+        const byDateKeySnap = await Promise.race([
+          getDocs(query(colRef, where("dateKey", "==", dateKey), limit(100))).catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), 4000))
+        ]);
+        const collectFromSnap = (snap: any) => {
+          if (!snap || !("forEach" in snap)) return;
+          snap.forEach((d: any) => {
+            const e = d.data();
+            if (e.enquiryType === "online") return;
+            const num = Number(e.dailyTokenNo);
+            if (!isNaN(num) && num > 0) tokenSet.add(num);
+          });
+        };
+        collectFromSnap(byDateKeySnap);
+        if (!byDateKeySnap || (byDateKeySnap as any).size === 0) {
+          const byDmySnap = await Promise.race([
+            getDocs(query(colRef, where("entryDate", "==", dmy), limit(100))).catch(() => null),
+            new Promise<null>((r) => setTimeout(() => r(null), 4000))
+          ]);
+          collectFromSnap(byDmySnap);
+        }
+        floorMax = tokenSet.size > 0 ? Math.max(...Array.from(tokenSet)) : 0;
+        const seededPass = await tryAtomicAllocate(true);
+        if (typeof seededPass.allocated === "number" && seededPass.allocated > 0) {
+          return seededPass.allocated;
+        }
       }
     }
   } catch (err: any) {
     if (isQuotaError(err)) {
-      markQuotaExhausted(300000);
+      markQuotaExhausted(30000);
     }
   }
 
   const tokens = Array.from(tokenSet);
   if (tokens.length === 0) return 1;
   return Math.max(...tokens) + 1;
+}
+
+export async function syncDailyTokenFloorToFirestore(dmy: string, dateKey: string, tokenNo: number): Promise<void> {
+  if (!isFirebaseConfigured() || !Number.isFinite(tokenNo) || tokenNo <= 0 || tokenNo >= 5000) return;
+  try {
+    const counterDocId = `daily_token_${dateKey.replace(/[^0-9-]/g, "") || dmy.replace(/[^0-9-]/g, "")}`;
+    const counterRef = doc(db, "system_metadata", counterDocId);
+    await Promise.race([
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(counterRef);
+        const remoteHigh = snap.exists() ? Number(snap.data()?.highestToken || 0) : 0;
+        const safeRemote = !isNaN(remoteHigh) && remoteHigh >= 0 && remoteHigh < 5000 ? remoteHigh : 0;
+        if (tokenNo > safeRemote) {
+          tx.set(counterRef, { highestToken: tokenNo, dateKey, entryDate: dmy, updatedAt: Date.now() }, { merge: true });
+        }
+      }),
+      new Promise<null>((r) => setTimeout(() => r(null), 3500))
+    ]);
+  } catch {}
 }
 
 // Atomically claim a parent_self_entries token in Firestore, preventing simultaneous dual-counsellor claims

@@ -163,6 +163,41 @@ test("App.tsx retries failed form saves and protects unsynced Admission Confirme
   assert(appSrc.includes("const attemptSave = (attempt: number)"), "saveToFirestore must retry transient Firestore write failures");
 });
 
+// 9. Firestore read-quota efficiency guard
+test("Firestore sync & token allocation avoid redundant full-collection scans", () => {
+  const appSrc = readRel("src/App.tsx");
+  const fbSrc = readRel("src/utils/firebase.ts");
+  const cpSrc = readRel("src/components/CounsellingPortal.tsx");
+  assert(!appSrc.includes("handleVisibilityRefresh"), "App.tsx must not run automatic full-collection getDocsFromServer on tab visibility changes");
+  assert(appSrc.includes('syncDocument<{ lastWipedAt?: number }>("system_metadata", "status"'), "App.tsx must subscribe to system_metadata/status via syncDocument, not full collection");
+  assert(cpSrc.includes('syncDocument<{ allowCounsellorMultiDelete?: boolean }>(\n        "system_metadata",\n        "counselling_settings"'), "CounsellingPortal must subscribe to system_metadata/counselling_settings via syncDocument, not full collection");
+  assert(fbSrc.includes("tryAtomicAllocate(false)"), "getNextDailyTokenNo must check daily_token_* counter doc first via 1-read transaction before scanning entries");
+});
+
+// 10. Permanent non-blocking parent tokens, atomic tickets, and claim integrity guard
+test("Parent tokens, counsellor claims, and IT tickets never regress to quota lockouts or colliding IDs", () => {
+  const fbSrc = readRel("src/utils/firebase.ts");
+  const cpSrc = readRel("src/components/CounsellingPortal.tsx");
+  const pfmSrc = readRel("src/components/ParentFormMobileOnly.tsx");
+  const pkvSrc = readRel("src/components/ParentKioskView.tsx");
+  const rtSrc = readRel("src/components/RaiseTicket.tsx");
+  const tpSrc = readRel("src/components/TeacherPortal.tsx");
+
+  assert(!fbSrc.includes("sessionStorage.setItem(READ_QUOTA_BACKOFF_KEY"), "firebase.ts must never lock out tabs with persistent sessionStorage quota backoff");
+  assert(fbSrc.includes("export async function reserveNextTicketIdFromFirestore"), "firebase.ts must provide atomic reserveNextTicketIdFromFirestore");
+  assert(rtSrc.includes("reserveNextTicketIdFromFirestore("), "RaiseTicket.tsx must allocate ticket numbers atomically");
+  assert(tpSrc.includes("reserveNextTicketIdFromFirestore("), "TeacherPortal.tsx must allocate ticket numbers atomically");
+
+  for (const [name, src] of [["ParentFormMobileOnly", pfmSrc], ["ParentKioskView", pkvSrc]]) {
+    assert(!src.includes("Cloud Sync Quota Reached"), `${name} must never show scary quota lockout text to parents`);
+    assert(src.includes("bomis_pending_parent_cloud_sync"), `${name} must queue and retry offline/transiently failed parent token saves`);
+  }
+
+  assert(!cpSrc.includes("isReadQuotaPaused"), "CounsellingPortal must not render quota-lockout banners");
+  assert(cpSrc.includes("normalizeParentDayKey"), "CounsellingPortal must normalize YYYY-MM-DD and DD-MM-YYYY keys when deduplicating walk-in tokens");
+  assert(!cpSrc.includes('const dateKey = now.toISOString().split("T")[0]'), "CounsellingPortal must not use UTC toISOString() for walk-in dateKey");
+});
+
 let passed = 0;
 for (const c of checks) {
   try {

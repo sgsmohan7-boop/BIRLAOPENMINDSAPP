@@ -24,6 +24,7 @@ import {
   Moon
 } from "lucide-react";
 import { Ticket as TicketType, Room, Priority, SchoolBranch, TicketStatus, getNextTicketId, getNowFormatted } from "../types";
+import { reserveNextTicketIdFromFirestore } from "../utils/firebase";
 
 interface TeacherPortalProps {
   rooms: Room[];
@@ -129,7 +130,7 @@ export default function TeacherPortal({
     return matchesSearch && matchesStatus;
   });
 
-  const handleCreateTicket = (e: React.FormEvent) => {
+  const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!staffName.trim() || !actualIssue.trim() || !mobile.trim()) {
       alert("Please enter all details (your name, mobile number, and support issue)!");
@@ -143,7 +144,7 @@ export default function TeacherPortal({
 
     const nowStr = getNowFormatted();
 
-    const tktId = getNextTicketId(tickets, history);
+    const tktId = await reserveNextTicketIdFromFirestore(tickets, history).catch(() => getNextTicketId(tickets, history));
 
     const newTicket: TicketType = {
       id: tktId,

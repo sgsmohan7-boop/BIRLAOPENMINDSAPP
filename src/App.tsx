@@ -79,6 +79,7 @@ import { Ticket, InventoryItem, Room, EmployeeAllocation, WarrantyContract, Scho
 import { motion, AnimatePresence } from "motion/react";
 import { 
   syncCollection, 
+  syncDocument,
   saveDocument, 
   deleteDocument, 
   isFirebaseConfigured, 
@@ -823,39 +824,26 @@ export default function App() {
     }
   }, [isParentKioskMode, isLoggedIn, userRole, computeCloudAuthoritativeEnquiries]);
 
-  // Run authoritative server sync automatically on Login/Boot, long idle wake (>15 min), and network reconnect
+  // Live onSnapshot listeners handle login/boot, offline cache, and network reconnects using delta sync (saving daily Firestore read quota).
+  // Reserve full getDocsFromServer scans (performAuthoritativeCloudSync) strictly for explicit manual Refresh clicks.
   useEffect(() => {
-    if (isParentKioskMode || !isLoggedIn || userRole === "Student" || userRole === "Teacher") {
+    if (isParentKioskMode || !isLoggedIn || userRole === "Student" || userRole === "Teacher" || !isFirebaseConfigured() || isFirestoreQuotaExhausted()) {
       setIsCloudSyncing(false);
       return;
     }
 
-    performAuthoritativeCloudSync(true);
+    const handleQuotaStop = () => setIsCloudSyncing(false);
+    window.addEventListener("firestore-quota-exhausted", handleQuotaStop);
 
-    const handleVisibilityRefresh = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
-        const elapsed = Date.now() - lastVisibilitySyncRef.current;
-        if (elapsed > 15 * 60 * 1000) {
-          lastVisibilitySyncRef.current = Date.now();
-          performAuthoritativeCloudSync(true);
-        }
-      } else if (typeof document !== "undefined" && document.hidden) {
-        lastVisibilitySyncRef.current = Date.now();
-      }
-    };
+    const safetyTimer = setTimeout(() => {
+      setIsCloudSyncing(false);
+    }, 6000);
 
-    const handleOnlineReconnect = () => {
-      lastVisibilitySyncRef.current = Date.now();
-      performAuthoritativeCloudSync(true);
-    };
-
-    document.addEventListener("visibilitychange", handleVisibilityRefresh);
-    window.addEventListener("online", handleOnlineReconnect);
     return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityRefresh);
-      window.removeEventListener("online", handleOnlineReconnect);
+      clearTimeout(safetyTimer);
+      window.removeEventListener("firestore-quota-exhausted", handleQuotaStop);
     };
-  }, [isLoggedIn, isParentKioskMode, userRole, performAuthoritativeCloudSync]);
+  }, [isLoggedIn, isParentKioskMode, userRole]);
 
   const handleSyncRefresh = async (): Promise<boolean> => {
     if (isSyncRefreshing) return false;
@@ -1402,7 +1390,7 @@ export default function App() {
       const isManagementRole = userRole === "Management";
       const isAdminRole = !isCounsellingOnlyRole && !isTeacherRole && !isManagementRole;
 
-      const itUnsubs = isCounsellingOnlyRole ? [] : [
+      const itUnsubs = (isCounsellingOnlyRole || isManagementRole) ? [] : [
         syncCollection<Ticket>("tickets", (items) => {
           if (localStorage.getItem("sgs_wiping_database") === "true") {
             setTickets([]);
@@ -1664,8 +1652,7 @@ export default function App() {
             }
           }, []),
 
-          syncCollection<{ id: string; lastWipedAt?: number }>("system_metadata", (items) => {
-            const statusDoc = items.find(i => i.id === "status");
+          syncDocument<{ lastWipedAt?: number }>("system_metadata", "status", (statusDoc) => {
             if (statusDoc?.lastWipedAt) {
               const localLastWipe = localStorage.getItem("sgs_local_last_wiped") 
                 ? parseInt(localStorage.getItem("sgs_local_last_wiped")!, 10) 
@@ -1681,7 +1668,7 @@ export default function App() {
                 setWarranty([]);
               }
             }
-          }, [])
+          })
         ] : []),
       ];
 

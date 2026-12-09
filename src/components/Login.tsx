@@ -33,7 +33,7 @@ import {
 } from "lucide-react";
 import { collection, getDocs, getDocsFromServer, enableNetwork } from "firebase/firestore";
 import { SchoolBranch, COUNSELLORS_LIST, CounsellorProfile, CounsellorAccount, ManagementAccount, loadManagementAccounts, saveManagementAccounts, mergeWithDefaultManagementAccounts, ITStaffAccount } from "../types";
-import { signInAsDesktopUser, loginWithEmail, getUserIAMRole, isFirebaseConfigured, isFirestoreQuotaExhausted, fetchCollectionDocs, db } from "../utils/firebase";
+import { signInAsDesktopUser, loginWithEmail, getUserIAMRole, isFirebaseConfigured, fetchCollectionDocs, db } from "../utils/firebase";
 import { loadCounsellorAccounts, saveCounsellorAccounts, mergeWithDefaultCounsellorAccounts, getDeletedCounsellorAccountIds, recordDeletedCounsellorAccountIds, loadITStaffAccounts, saveITStaffAccounts, mergeWithDefaultITStaffAccounts } from "../utils/storage";
 import PortalLinksModal from "./PortalLinksModal";
 import PortalShowcaseCarousel from "./PortalShowcaseCarousel";
@@ -378,36 +378,42 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
         }
       }
 
-      // Always pull latest counsellor_accounts from Firestore on Login mount so accounts created on ANY device/domain sync immediately
-      if (isFirebaseConfigured() && !isFirestoreQuotaExhausted()) {
-        try {
-          const [fsCounsellors, fsDeleted] = await Promise.all([
-            fetchCollectionDocs<CounsellorAccount>("counsellor_accounts", true),
-            fetchCollectionDocs<{ id: string; username?: string }>("deleted_counsellor_accounts", false)
-          ]);
+      // Scope Firestore account preload to the active portal so e.g. ?portal=counselling never wastes reads on management/IT docs
+      if (isFirebaseConfigured()) {
+        const shouldLoadCounsellors = !lockedPortal || lockedPortal === "counsellor" || lockedPortal === "admin";
+        const shouldLoadMgmt = !lockedPortal || lockedPortal === "management" || lockedPortal === "admin" || lockedPortal === "counsellor";
+        const shouldLoadIT = !lockedPortal || lockedPortal === "it" || lockedPortal === "admin";
 
-          const cloudDeletedIds = Array.isArray(fsDeleted)
-            ? fsDeleted.map(d => d.id || d.username || "").filter(Boolean)
-            : [];
-          if (cloudDeletedIds.length > 0) {
-            recordDeletedCounsellorAccountIds(cloudDeletedIds);
-          }
+        if (shouldLoadCounsellors) {
+          try {
+            const [fsCounsellors, fsDeleted] = await Promise.all([
+              fetchCollectionDocs<CounsellorAccount>("counsellor_accounts", false),
+              fetchCollectionDocs<{ id: string; username?: string }>("deleted_counsellor_accounts", false)
+            ]);
 
-          if (Array.isArray(fsCounsellors) && fsCounsellors.length > 0 && isMounted) {
-            const combinedDeleted = [...serverDeletedCounsellors, ...cloudDeletedIds];
-            // Prioritize Firestore cloud accounts first, then merge server accounts
-            const merged = mergeWithDefaultCounsellorAccounts(
-              [...fsCounsellors, ...serverCounsellors],
-              combinedDeleted
-            );
-            setLiveCounsellorAccounts(merged);
-            saveCounsellorAccounts(merged);
+            const cloudDeletedIds = Array.isArray(fsDeleted)
+              ? fsDeleted.map(d => d.id || d.username || "").filter(Boolean)
+              : [];
+            if (cloudDeletedIds.length > 0) {
+              recordDeletedCounsellorAccountIds(cloudDeletedIds);
+            }
+
+            if (Array.isArray(fsCounsellors) && fsCounsellors.length > 0 && isMounted) {
+              const combinedDeleted = [...serverDeletedCounsellors, ...cloudDeletedIds];
+              // Prioritize Firestore cloud accounts first, then merge server accounts
+              const merged = mergeWithDefaultCounsellorAccounts(
+                [...fsCounsellors, ...serverCounsellors],
+                combinedDeleted
+              );
+              setLiveCounsellorAccounts(merged);
+              saveCounsellorAccounts(merged);
+            }
+          } catch (e) {
+            console.warn("Firestore live counsellor accounts preload warning:", e);
           }
-        } catch (e) {
-          console.warn("Firestore live counsellor accounts preload warning:", e);
         }
 
-        if (!serverLoadedMgmt) {
+        if (!serverLoadedMgmt && shouldLoadMgmt && lockedPortal !== "counsellor") {
           try {
             const snapMgmt = await getDocs(collection(db, "management_accounts"));
             const fsMgmt: ManagementAccount[] = [];
@@ -422,7 +428,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
           }
         }
 
-        if (!serverLoadedIT) {
+        if (!serverLoadedIT && shouldLoadIT) {
           try {
             const snap = await getDocs(collection(db, "it_staff_accounts"));
             const fsItems: ITStaffAccount[] = [];
@@ -497,7 +503,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
     }
 
     // 3. If still not found, query live Firestore database collection directly
-    if (!matched && isFirebaseConfigured() && !isFirestoreQuotaExhausted()) {
+    if (!matched && isFirebaseConfigured()) {
       try {
         const snap = await getDocs(collection(db, "it_staff_accounts"));
         const fsItems: ITStaffAccount[] = [];
@@ -635,7 +641,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
     }
 
     // 3. If still not found, query Firestore collection directly
-    if (!mgmtFound && isFirebaseConfigured() && !isFirestoreQuotaExhausted()) {
+    if (!mgmtFound && isFirebaseConfigured()) {
       try {
         const snap = await getDocs(collection(db, "management_accounts"));
         const fsItems: ManagementAccount[] = [];
@@ -831,9 +837,19 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
     setError("");
 
     try {
-      // 1. Always fetch latest counsellor_accounts from Firestore server first (with 8s guard for cold mobile/browser connections)
-      let found: CounsellorAccount | undefined;
-      if (isFirebaseConfigured() && !isFirestoreQuotaExhausted()) {
+      const enteredPass = counsellorPassword.trim();
+      const isPasswordMatch = (acc?: CounsellorAccount) => {
+        if (!acc) return false;
+        const matchedPass = (acc.password || "").trim();
+        return enteredPass === matchedPass || (matchedPass.length > 0 && enteredPass.toLowerCase() === matchedPass.toLowerCase());
+      };
+
+      // 1. Check already-loaded live state & localStorage first (saves Firestore daily read quota)
+      const localCounsellors = loadCounsellorAccounts();
+      let found: CounsellorAccount | undefined = matchAccount([...activeCounsellorAccounts, ...localCounsellors]);
+
+      // 2. Only query Firestore server if account is missing locally OR password differs (e.g. newly created or recently reset by Admin)
+      if ((!found || !isPasswordMatch(found)) && isFirebaseConfigured()) {
         try {
           try { await enableNetwork(db); } catch {}
           const snap = await Promise.race([
@@ -847,18 +863,12 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
               const merged = mergeWithDefaultCounsellorAccounts(fsItems);
               setLiveCounsellorAccounts(merged);
               saveCounsellorAccounts(merged);
-              found = matchAccount(merged) || matchAccount(fsItems);
+              found = matchAccount(merged) || matchAccount(fsItems) || found;
             }
           }
         } catch (err) {
           console.warn("Firestore live counsellor accounts query notice:", err);
         }
-      }
-
-      // 2. Fall back to live state and localStorage if offline or already preloaded
-      if (!found) {
-        const localCounsellors = loadCounsellorAccounts();
-        found = matchAccount([...activeCounsellorAccounts, ...localCounsellors]);
       }
 
       // 3. Query local server repo if still not found
@@ -881,7 +891,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
       }
 
       // 4. Cached Firestore query fallback if server call timed out
-      if (!found && isFirebaseConfigured() && !isFirestoreQuotaExhausted()) {
+      if (!found && isFirebaseConfigured()) {
         try {
           const snap = await getDocs(collection(db, "counsellor_accounts"));
           const fsItems: CounsellorAccount[] = [];
@@ -951,13 +961,7 @@ export default function Login({ onLogin, theme = "light", toggleTheme, counsello
         return;
       }
 
-      const enteredPass = counsellorPassword.trim();
-      const matchedPass = (found.password || "").trim();
-      const isPassValid = 
-        enteredPass === matchedPass || 
-        (matchedPass.length > 0 && enteredPass.toLowerCase() === matchedPass.toLowerCase());
-
-      if (!isPassValid) {
+      if (!isPasswordMatch(found)) {
         setError(`Incorrect Password for ${found.name}! Please enter the correct password set for this account.`);
         return;
       }

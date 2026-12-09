@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { PlusCircle, Info, ShieldCheck, Ticket } from "lucide-react";
 import { Ticket as TicketType, Room, Priority, getNextTicketId, getNowFormatted } from "../types";
+import { reserveNextTicketIdFromFirestore } from "../utils/firebase";
 
 interface RaiseTicketProps {
   rooms: Room[];
@@ -28,7 +29,7 @@ export default function RaiseTicket({ rooms, tickets, history, updateTickets, ju
     }
   }, [selectedRoomId, rooms]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!staffName.trim() || !actualIssue.trim() || !mobile.trim()) {
       alert("All fields are mandatory including staff name, reported problem, and contact mobile!");
@@ -44,7 +45,7 @@ export default function RaiseTicket({ rooms, tickets, history, updateTickets, ju
 
     const nowStr = getNowFormatted();
 
-    const tktId = getNextTicketId(tickets, history);
+    const tktId = await reserveNextTicketIdFromFirestore(tickets, history).catch(() => getNextTicketId(tickets, history));
 
     const newTicket: TicketType = {
       id: tktId,

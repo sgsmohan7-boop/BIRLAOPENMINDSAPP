@@ -22,7 +22,7 @@ import {
   Camera
 } from "lucide-react";
 import { ParentSelfEntry } from "../types";
-import { isFirebaseConfigured, saveDocument, getNextDailyTokenNo } from "../utils/firebase";
+import { isFirebaseConfigured, saveDocument, getNextDailyTokenNo, syncDailyTokenFloorToFirestore } from "../utils/firebase";
 import ParentFormMobileOnly from "./ParentFormMobileOnly";
 
 interface ParentKioskViewProps {
@@ -108,6 +108,43 @@ export default function ParentKioskView({
         }
       })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const PENDING_SYNC_KEY = "bomis_pending_parent_cloud_sync";
+    const flushPendingParentEntries = async () => {
+      if (!isFirebaseConfigured() || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+      try {
+        const raw = localStorage.getItem(PENDING_SYNC_KEY);
+        if (!raw) return;
+        const queue: ParentSelfEntry[] = JSON.parse(raw);
+        if (!Array.isArray(queue) || queue.length === 0) return;
+        const remaining: ParentSelfEntry[] = [];
+        for (const item of queue) {
+          if (!item?.id) continue;
+          const ok = await saveDocument("parent_self_entries", item.id, item).catch(() => false);
+          if (!ok) {
+            remaining.push(item);
+          } else if (item.enquiryType !== "online" && item.dailyTokenNo && item.entryDate && item.dateKey) {
+            syncDailyTokenFloorToFirestore(item.entryDate, item.dateKey, item.dailyTokenNo).catch(() => {});
+          }
+        }
+        if (remaining.length === 0) {
+          localStorage.removeItem(PENDING_SYNC_KEY);
+          setCloudSyncSuccess(true);
+        } else {
+          localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(remaining));
+        }
+      } catch {}
+    };
+
+    flushPendingParentEntries();
+    const timer = setInterval(flushPendingParentEntries, 6000);
+    window.addEventListener("online", flushPendingParentEntries);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("online", flushPendingParentEntries);
+    };
   }, []);
 
   // Custom QR Code Target URL
@@ -283,19 +320,32 @@ export default function ParentKioskView({
       } : undefined
     };
 
-    // 1. Direct real-time Firebase Firestore save + bounded server API sync in parallel
+    // 1. Direct real-time Firebase Firestore save (multi-retry + offline queue) + bounded server API sync in parallel
     let srvOk = false;
+    const PENDING_SYNC_KEY = "bomis_pending_parent_cloud_sync";
+    const enqueuePendingCloudRetry = (entryToQueue: ParentSelfEntry) => {
+      try {
+        const raw = localStorage.getItem(PENDING_SYNC_KEY);
+        const existing: ParentSelfEntry[] = raw ? JSON.parse(raw) : [];
+        const next = [entryToQueue, ...(Array.isArray(existing) ? existing.filter(x => x?.id !== entryToQueue.id) : [])].slice(0, 20);
+        localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(next));
+      } catch {}
+    };
+
     const saveToCloud = async () => {
       if (!isFirebaseConfigured()) return false;
-      try {
-        const ok = await saveDocument("parent_self_entries", id1, finalEntry1);
-        if (ok) return true;
-        await new Promise((r) => setTimeout(r, 400));
-        return await saveDocument("parent_self_entries", id1, finalEntry1);
-      } catch (fErr) {
-        console.warn("Firestore parent entry save warning:", fErr);
-        return false;
+      const delays = [0, 600, 1500];
+      for (const delay of delays) {
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+        try {
+          const ok = await saveDocument("parent_self_entries", id1, finalEntry1);
+          if (ok) return true;
+        } catch (fErr) {
+          console.warn("Firestore parent entry save warning:", fErr);
+        }
       }
+      enqueuePendingCloudRetry(finalEntry1);
+      return false;
     };
 
     const syncToServer = async () => {
@@ -317,8 +367,10 @@ export default function ParentKioskView({
               if (resData.entry && resData.entry.dailyTokenNo && Number(resData.entry.dailyTokenNo) > Number(finalEntry1.dailyTokenNo || 0)) {
                 finalEntry1.dailyTokenNo = resData.entry.dailyTokenNo;
                 dailyTokenNo1 = resData.entry.dailyTokenNo;
+                syncDailyTokenFloorToFirestore(dmy, dateKey, Number(finalEntry1.dailyTokenNo)).catch(() => {});
                 if (isFirebaseConfigured()) {
-                  await saveDocument("parent_self_entries", id1, finalEntry1).catch(() => {});
+                  const updatedOk = await saveDocument("parent_self_entries", id1, finalEntry1).catch(() => false);
+                  if (!updatedOk) enqueuePendingCloudRetry(finalEntry1);
                 }
               }
             }
@@ -824,7 +876,7 @@ export default function ParentKioskView({
                         </p>
                         {!cloudSyncSuccess && (
                           <p className="text-[#9A3412] bg-[#FFEDD5] border border-[#FDBA74] rounded-lg px-2.5 py-1.5 text-[11px] font-bold mt-2">
-                            ⚠️ Cloud Sync Quota Reached: Please show this Token #{assignedToken} screen directly at the Admissions Reception Desk if your name is not yet called.
+                            Your token is saved on this device. Please show this Token #{assignedToken} screen at the Admissions Reception Desk.
                           </p>
                         )}
                       </div>

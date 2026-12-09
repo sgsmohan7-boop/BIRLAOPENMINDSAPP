@@ -121,7 +121,7 @@ import {
   deduplicateEnquiries
 } from "../utils/storage";
 import { deleteAudioRecordingBlob, findAudioRecordingBlob, formatAudioDuration, sanitizeAudioDuration, saveAudioRecordingBlob } from "../utils/audioStorage";
-import { isFirebaseConfigured, syncCollection, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, updateDocumentIfExists, deleteDocument, getNextDailyTokenNo, isFirestoreQuotaExhausted, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore, claimParentEntryInFirestore } from "../utils/firebase";
+import { isFirebaseConfigured, syncCollection, syncDocument, fetchCollectionDocs, fetchPendingParentEntriesFromFirestore, saveDocument, updateDocumentIfExists, deleteDocument, getNextDailyTokenNo, clearQuotaExhausted, reserveNextEnquiryNoFromFirestore, syncEnquiryCounterFloorToFirestore, claimParentEntryInFirestore } from "../utils/firebase";
 import { printOfficialAdmissionForm } from "../utils/printAdmissionForm";
 import { normalizeCounsellorIdentity } from "../utils/counsellorNormalizer";
 import { synthesizeAndMergeEnquiries, formatCanonicalEnquiryNo, extractEnquirySerialNum, isSameStudentRecord, compareEnquiriesBySerial } from "../utils/enquirySynthesis";
@@ -193,16 +193,21 @@ function deduplicateParentEntries(entries: ParentSelfEntry[], treatFirestoreAuth
 
   const result = Array.from(map.values());
 
-  // Auto-normalize daily token numbers per day so duplicate token #1 issues are fixed cleanly
-  const byDate = new Map<string, ParentSelfEntry[]>();
-  for (const item of result) {
-    const key = item.dateKey || item.entryDate || (item.formattedDate ? eDate(item) : "legacy");
-    if (!byDate.has(key)) byDate.set(key, []);
-    byDate.get(key)!.push(item);
+  function normalizeParentDayKey(item: ParentSelfEntry): string {
+    const raw = (item.dateKey || item.entryDate || (item.formattedDate ? item.formattedDate.split(" ")[0] : "") || "").trim();
+    if (!raw) return "legacy";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+    const dmyMatch = raw.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+    if (dmyMatch) return `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}`;
+    return raw;
   }
 
-  function eDate(i: ParentSelfEntry): string {
-    return i.formattedDate ? i.formattedDate.split(" ")[0] : "";
+  // Auto-normalize daily token numbers per day so duplicate token #1 issues are fixed without renumbering valid tokens
+  const byDate = new Map<string, ParentSelfEntry[]>();
+  for (const item of result) {
+    const key = normalizeParentDayKey(item);
+    if (!byDate.has(key)) byDate.set(key, []);
+    byDate.get(key)!.push(item);
   }
 
   for (const [, dayItems] of byDate.entries()) {
@@ -213,17 +218,27 @@ function deduplicateParentEntries(entries: ParentSelfEntry[], treatFirestoreAuth
       }
     });
 
-    // 2. Physical walk-ins: Strictly sequential daily tokens (1, 2, 3...)
-    const activeItems = dayItems.filter(i => i.status !== "dismissed" && i.enquiryType !== "online");
-    
-    // Sort chronologically by submittedAt so earlier submitted entries preserve their assigned tokens
-    activeItems.sort((a, b) => new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime());
+    // 2. Physical walk-ins: Preserve every valid existing token (including dismissed/completed) so numbers never mismatch parent screens
+    const walkinItems = dayItems.filter(i => i.enquiryType !== "online");
+    walkinItems.sort((a, b) => {
+      const statusDiff = (a.status === "dismissed" ? 1 : 0) - (b.status === "dismissed" ? 1 : 0);
+      if (statusDiff !== 0) return statusDiff;
+      return new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime();
+    });
 
     const usedTokens = new Set<number>();
+    walkinItems.forEach((item) => {
+      const tokenNum = Number(item.dailyTokenNo);
+      if (item.status === "dismissed" && tokenNum > 0 && !isNaN(tokenNum)) {
+        usedTokens.add(tokenNum);
+      }
+    });
+
+    const activeItems = walkinItems.filter(i => i.status !== "dismissed");
     for (const item of activeItems) {
       const tokenNum = Number(item.dailyTokenNo);
       if (!tokenNum || isNaN(tokenNum) || tokenNum <= 0 || usedTokens.has(tokenNum)) {
-        let nextSeq = 1;
+        let nextSeq = usedTokens.size > 0 ? Math.max(...Array.from(usedTokens)) + 1 : 1;
         while (usedTokens.has(nextSeq)) {
           nextSeq++;
         }
@@ -237,8 +252,8 @@ function deduplicateParentEntries(entries: ParentSelfEntry[], treatFirestoreAuth
 
   return result.sort((a, b) => {
     // Today's entries ordered by daily token number ascending
-    const aDate = a.dateKey || a.entryDate || (a.formattedDate ? a.formattedDate.split(" ")[0] : "");
-    const bDate = b.dateKey || b.entryDate || (b.formattedDate ? b.formattedDate.split(" ")[0] : "");
+    const aDate = normalizeParentDayKey(a);
+    const bDate = normalizeParentDayKey(b);
     if (aDate === bDate && a.dailyTokenNo && b.dailyTokenNo) {
       return a.dailyTokenNo - b.dailyTokenNo;
     }
@@ -500,22 +515,20 @@ export default function CounsellingPortal({
     };
   }, []);
 
-  // Sync Super Admin "Counsellor Multi-Delete" permission across all Counsellor & Admin portals in real time
+  // Sync Super Admin "Counsellor Multi-Delete" permission across all Counsellor & Admin portals in real time (single doc only)
   React.useEffect(() => {
     if (!isFirebaseConfigured()) return;
     let unsub: (() => void) | undefined;
     try {
-      unsub = syncCollection<{ id: string; allowCounsellorMultiDelete?: boolean }>(
+      unsub = syncDocument<{ allowCounsellorMultiDelete?: boolean }>(
         "system_metadata",
-        (docs) => {
-          if (!Array.isArray(docs)) return;
-          const settingsDoc = docs.find((d) => d && d.id === "counselling_settings");
+        "counselling_settings",
+        (settingsDoc) => {
           if (settingsDoc && typeof settingsDoc.allowCounsellorMultiDelete === "boolean") {
             setAllowCounsellorMultiDeleteState(settingsDoc.allowCounsellorMultiDelete);
             setAllowCounsellorMultiDelete(settingsDoc.allowCounsellorMultiDelete);
           }
-        },
-        []
+        }
       );
     } catch (err) {
       console.warn("Counselling settings sync notice:", err);
@@ -1073,9 +1086,22 @@ export default function CounsellingPortal({
     let parentsPulled = !isFirebaseConfigured();
     let enquiriesPulled = !onSyncRefresh;
 
-    // 1. Authoritative server-fresh Firestore pull for ALL parent_self_entries (pending, claimed, completed, dismissed, skipped)
+    // Clear any transient backoff when user taps Refresh Dept
     if (isFirebaseConfigured()) {
       clearQuotaExhausted();
+    }
+
+    if (onSyncRefresh) {
+      // Root performAuthoritativeCloudSync(true) already pulls parent_self_entries + counselling_forms + deleted_counselling_forms + counsellor_accounts in ONE batch (no double read!)
+      try {
+        const synced = await Promise.resolve(onSyncRefresh());
+        enquiriesPulled = synced === true;
+        parentsPulled = synced === true;
+        if (synced === true) {
+          firestoreParentsSyncedRef.current = true;
+        }
+      } catch {}
+    } else if (isFirebaseConfigured()) {
       try {
         const cloudEntries = await fetchCollectionDocs<ParentSelfEntry>("parent_self_entries", true);
         if (Array.isArray(cloudEntries)) {
@@ -1093,7 +1119,7 @@ export default function CounsellingPortal({
       } catch {}
     }
 
-    // 2. Express API fallback (only merges if Firestore snapshot hasn't loaded yet)
+    // Express API fallback (only merges if Firestore snapshot hasn't loaded yet)
     if (!firestoreParentsSyncedRef.current) {
       try {
         const res = await fetch("/api/parent-self-entry");
@@ -1110,13 +1136,6 @@ export default function CounsellingPortal({
             if (mergedOut) notifyParentEntriesChanged(mergedOut);
           }
         }
-      } catch {}
-    }
-
-    if (onSyncRefresh) {
-      try {
-        const synced = await Promise.resolve(onSyncRefresh());
-        enquiriesPulled = synced === true;
       } catch {}
     }
 
@@ -1222,7 +1241,7 @@ export default function CounsellingPortal({
       // 1. Ensure self-healing real-time onSnapshot listener is attached; only run server query when explicitly requested
       if (isFirebaseConfigured()) {
         attachFirestoreListener();
-        if (includeFirestoreCheck && !isFirestoreQuotaExhausted()) {
+        if (includeFirestoreCheck) {
           try {
             const serverEntries = await fetchCollectionDocs<ParentSelfEntry>("parent_self_entries", true);
             if (Array.isArray(serverEntries)) {
@@ -1317,7 +1336,7 @@ export default function CounsellingPortal({
 
     const handleQuotaCleared = () => {
       attachFirestoreListener();
-      fetchServerEntries(true);
+      fetchServerEntries(false);
     };
 
     const handleVisibilityChange = () => {
@@ -2051,6 +2070,11 @@ export default function CounsellingPortal({
         alert(`⚠️ Token #${entry.dailyTokenNo || entry.id} was just claimed by ${claimRes.conflictBy}!`);
         return;
       }
+      if (!claimRes.ok) {
+        setTimeout(() => {
+          claimParentEntryInFirestore(entry.id, entry, currentCounsellorId, currentCounsellorName, claimIso).catch(() => {});
+        }, 1500);
+      }
     }
 
     // Mark claimed in local state
@@ -2176,6 +2200,7 @@ export default function CounsellingPortal({
           const fbN = extractEnquirySerialNum(draftNo);
           if (srvN && fbN && srvN > fbN) {
             draftNo = data.enquiryNo;
+            syncEnquiryCounterFloorToFirestore(srvN).catch(() => {});
           }
         }
       } catch {}
@@ -2319,8 +2344,8 @@ export default function CounsellingPortal({
 
   const handleConvertOnlineToWalkin = async (entry: ParentSelfEntry) => {
     const now = new Date();
-    const dmy = now.toLocaleDateString("en-GB").replace(/\//g, "-");
-    const dateKey = now.toISOString().split("T")[0];
+    const dmy = `${String(now.getDate()).padStart(2, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}-${now.getFullYear()}`;
+    const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     let nextToken = 1;
     try {
       nextToken = await getNextDailyTokenNo(dmy, dateKey);
@@ -2382,6 +2407,7 @@ export default function CounsellingPortal({
         const fbN = extractEnquirySerialNum(sibNo);
         if (srvN && fbN && srvN > fbN) {
           sibNo = data.enquiryNo;
+          syncEnquiryCounterFloorToFirestore(srvN).catch(() => {});
         }
       }
     } catch {}
@@ -3607,6 +3633,7 @@ export default function CounsellingPortal({
         const fbN = extractEnquirySerialNum(nextNo);
         if (srvN && fbN && srvN > fbN) {
           nextNo = data.enquiryNo;
+          syncEnquiryCounterFloorToFirestore(srvN).catch(() => {});
         }
       }
     } catch {}
@@ -4039,9 +4066,12 @@ export default function CounsellingPortal({
     const updatedParentSelfEntries = parentSelfEntries.map(e => {
       const eStudentLower = (e.studentName || "").trim().toLowerCase();
       const ePhone = (e.contactNo || "").replace(/\D/g, "");
+      const sameStudentName = Boolean(
+        eStudentLower &&
+        (eStudentLower === targetStudentLower || (targetSibStudentLower && eStudentLower === targetSibStudentLower))
+      );
       const isMatch = claimedEntryIdsSet.has(e.id) ||
-        (eStudentLower && (eStudentLower === targetStudentLower || (targetSibStudentLower && eStudentLower === targetSibStudentLower))) ||
-        (targetPhone && ePhone && targetPhone === ePhone && (e.status === "claimed" || e.status === "pending"));
+        (sameStudentName && (!targetPhone || !ePhone || targetPhone === ePhone || e.status === "claimed"));
 
       if (isMatch) {
         matchedIdsToSync.add(e.id);
@@ -5254,7 +5284,7 @@ Warm regards,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(t)
             }).catch(() => {});
-            if (isFirebaseConfigured() && !isFirestoreQuotaExhausted()) {
+            if (isFirebaseConfigured()) {
               saveDocument("parent_self_entries", t.id, t).catch(() => {});
             }
           }
@@ -5620,10 +5650,16 @@ Warm regards,
             >
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isCloudSyncing || isRefreshingDept ? "bg-amber-500 animate-ping" : "bg-[#059669]"
+                  isCloudSyncing || isRefreshingDept
+                    ? "bg-amber-500 animate-ping"
+                    : "bg-[#059669]"
                 }`}
               />
-              <span>{isCloudSyncing || isRefreshingDept ? "Syncing Cloud..." : "Cloud Live"}</span>
+              <span>
+                {isCloudSyncing || isRefreshingDept
+                  ? "Syncing Cloud..."
+                  : "Cloud Live"}
+              </span>
             </div>
 
             <button

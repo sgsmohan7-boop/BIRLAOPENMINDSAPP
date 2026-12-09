@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { 
   School, 
   CheckCircle2, 
@@ -17,7 +17,7 @@ import {
   Clock
 } from "lucide-react";
 import { ParentSelfEntry, EnquiryType, getNextOnlineEnquiryNo, recordHighestOnlineEnquiryNumber } from "../types";
-import { isFirebaseConfigured, saveDocument, getNextDailyTokenNo } from "../utils/firebase";
+import { isFirebaseConfigured, saveDocument, getNextDailyTokenNo, syncDailyTokenFloorToFirestore } from "../utils/firebase";
 
 interface ParentFormMobileOnlyProps {
   onSubmitSuccess?: (entry: ParentSelfEntry) => void;
@@ -75,6 +75,43 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
     date: "",
     time: ""
   });
+
+  useEffect(() => {
+    const PENDING_SYNC_KEY = "bomis_pending_parent_cloud_sync";
+    const flushPendingParentEntries = async () => {
+      if (!isFirebaseConfigured() || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+      try {
+        const raw = localStorage.getItem(PENDING_SYNC_KEY);
+        if (!raw) return;
+        const queue: ParentSelfEntry[] = JSON.parse(raw);
+        if (!Array.isArray(queue) || queue.length === 0) return;
+        const remaining: ParentSelfEntry[] = [];
+        for (const item of queue) {
+          if (!item?.id) continue;
+          const ok = await saveDocument("parent_self_entries", item.id, item).catch(() => false);
+          if (!ok) {
+            remaining.push(item);
+          } else if (item.enquiryType !== "online" && item.dailyTokenNo && item.entryDate && item.dateKey) {
+            syncDailyTokenFloorToFirestore(item.entryDate, item.dateKey, item.dailyTokenNo).catch(() => {});
+          }
+        }
+        if (remaining.length === 0) {
+          localStorage.removeItem(PENDING_SYNC_KEY);
+          setCloudSyncSuccess(true);
+        } else {
+          localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(remaining));
+        }
+      } catch {}
+    };
+
+    flushPendingParentEntries();
+    const timer = setInterval(flushPendingParentEntries, 6000);
+    window.addEventListener("online", flushPendingParentEntries);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("online", flushPendingParentEntries);
+    };
+  }, []);
 
   // Form fields
   const [studentName, setStudentName] = useState("");
@@ -246,22 +283,34 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
       } : undefined
     };
 
-    // 1. Direct real-time Firebase Firestore save (with 1 retry) + bounded server API sync in parallel
+    // 1. Direct real-time Firebase Firestore save (with multi-attempt retry + offline queue fallback) + server API sync in parallel
     let fsOk = false;
     let srvOk = false;
+    const PENDING_SYNC_KEY = "bomis_pending_parent_cloud_sync";
+
+    const enqueuePendingCloudRetry = (entryToQueue: ParentSelfEntry) => {
+      try {
+        const raw = localStorage.getItem(PENDING_SYNC_KEY);
+        const existing: ParentSelfEntry[] = raw ? JSON.parse(raw) : [];
+        const next = [entryToQueue, ...(Array.isArray(existing) ? existing.filter(x => x?.id !== entryToQueue.id) : [])].slice(0, 20);
+        localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(next));
+      } catch {}
+    };
 
     const saveToCloud = async () => {
       if (!isFirebaseConfigured()) return false;
-      try {
-        const ok = await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1);
-        if (ok) return true;
-        // Single quick retry on transient mobile network blip
-        await new Promise((r) => setTimeout(r, 400));
-        return await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1);
-      } catch (fErr) {
-        console.warn("Firestore parent entry save warning:", fErr);
-        return false;
+      const delays = [0, 600, 1500];
+      for (const delay of delays) {
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+        try {
+          const ok = await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1);
+          if (ok) return true;
+        } catch (fErr) {
+          console.warn("Firestore parent entry save warning:", fErr);
+        }
       }
+      enqueuePendingCloudRetry(finalEntry1);
+      return false;
     };
 
     const syncToServer = async () => {
@@ -285,6 +334,7 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
                 finalEntry1.dailyTokenNo = json.entry.dailyTokenNo;
                 dailyTokenNo1 = json.entry.dailyTokenNo;
                 needsFirestoreAdjust = true;
+                syncDailyTokenFloorToFirestore(dmy, dateKey, Number(finalEntry1.dailyTokenNo)).catch(() => {});
               }
               if (enquiryType === "online" && json.entry.onlineRefNo && json.entry.onlineRefNo !== finalEntry1.onlineRefNo) {
                 finalEntry1.onlineRefNo = json.entry.onlineRefNo;
@@ -296,7 +346,8 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
                 }
               }
               if (needsFirestoreAdjust && isFirebaseConfigured()) {
-                await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1).catch(() => {});
+                const updatedOk = await saveDocument("parent_self_entries", finalEntry1.id, finalEntry1).catch(() => false);
+                if (!updatedOk) enqueuePendingCloudRetry(finalEntry1);
               }
             }
           }
@@ -577,7 +628,7 @@ export default function ParentFormMobileOnly({ onSubmitSuccess }: ParentFormMobi
                           </p>
                           {!cloudSyncSuccess && (
                             <p className="text-[#9A3412] bg-[#FFEDD5] border border-[#FDBA74] rounded-lg px-2.5 py-1.5 text-[11px] font-bold mt-2">
-                              ⚠️ Cloud Sync Quota Reached: Please show this Token #{assignedToken} screen directly at the Admissions Reception Desk if your name is not yet called.
+                              Your token is saved on this device. Please show this Token #{assignedToken} screen at the Admissions Reception Desk.
                             </p>
                           )}
                         </div>
