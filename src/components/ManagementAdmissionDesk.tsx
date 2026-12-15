@@ -63,12 +63,7 @@ export default function ManagementAdmissionDesk({
   const [expandedGradeId, setExpandedGradeId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"targets" | "cards" | "table">("targets");
 
-  const [selectedYear, setSelectedYear] = useState<string>(() => {
-    const has2728 = enquiries.some(e => (e.academicYear || "").trim() === "2027-2028");
-    if (has2728) return "2027-2028";
-    const has2627 = enquiries.some(e => !e.academicYear || (e.academicYear || "").trim() === "2026-2027");
-    return has2627 ? "2026-2027" : "2027-2028";
-  });
+  const [selectedYear, setSelectedYear] = useState<string>("2027-2028");
 
   const [academicYears, setAcademicYears] = useState<string[]>(() => {
     const enqYears = enquiries.map(e => (e.academicYear || "").trim()).filter(Boolean);
@@ -628,7 +623,7 @@ export default function ManagementAdmissionDesk({
             <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
               Academic Year:
             </span>
-            {academicYears.map(yr => {
+            {academicYears.filter(yr => yr !== "2026-2027" && yr !== "2028-2029").map(yr => {
               const info = yearBreakdown[yr] || { total: 0, confirmed: 0 };
               const active = selectedYear === yr;
               return (
@@ -848,7 +843,7 @@ export default function ManagementAdmissionDesk({
           </div>
 
           {/* Executive Target vs Confirmed Matrix Table */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+          <div className="max-w-5xl mx-auto bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl shadow-xs overflow-hidden">
             {/* Table Action Header */}
             <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900">
               <div>
@@ -932,21 +927,21 @@ export default function ManagementAdmissionDesk({
             </div>
 
             <div className="overflow-auto max-h-[62vh] custom-scrollbar relative">
-              <table className="w-full text-xs border-collapse">
+              <table className="w-full text-xs border-separate border-spacing-0">
                 <thead className="sticky top-0 z-20">
-                  <tr className="bg-slate-50 dark:bg-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 shadow-[inset_0_-1px_0_0_rgba(226,232,240,1)] dark:shadow-[inset_0_-1px_0_0_rgba(51,65,85,1)]">
-                    <th className="py-3 px-4 text-left sticky left-0 top-0 z-30 bg-slate-50 dark:bg-slate-800 whitespace-nowrap">
+                  <tr className="bg-slate-100 dark:bg-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                    <th className="py-2.5 px-3.5 text-left sticky left-0 top-0 z-30 bg-slate-100 dark:bg-slate-800 whitespace-nowrap border-b-2 border-r border-slate-300 dark:border-slate-600">
                       Grade
                     </th>
-                    <th className="py-3 px-4 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">{yearShort} Total Leads</th>
-                    <th className="py-3 px-4 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">{yearShort} Admission Count</th>
-                    <th className="py-3 px-4 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">Target for {yearShort}</th>
-                    <th className="py-3 px-4 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">More to go</th>
-                    <th className="py-3 px-4 text-center whitespace-nowrap bg-slate-50 dark:bg-slate-800">Admission Cancelled</th>
-                    <th className="py-3 px-4 text-left w-48 whitespace-nowrap bg-slate-50 dark:bg-slate-800">Achievement</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap bg-slate-100 dark:bg-slate-800 border-b-2 border-r border-slate-300 dark:border-slate-600">{yearShort} Total Leads</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap bg-slate-100 dark:bg-slate-800 border-b-2 border-r border-slate-300 dark:border-slate-600">{yearShort} Admission Count</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap bg-slate-100 dark:bg-slate-800 border-b-2 border-r border-slate-300 dark:border-slate-600">Target for {yearShort}</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap bg-slate-100 dark:bg-slate-800 border-b-2 border-r border-slate-300 dark:border-slate-600">More to go</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap bg-slate-100 dark:bg-slate-800 border-b-2 border-r border-slate-300 dark:border-slate-600">Admission Cancelled</th>
+                    <th className="py-2.5 px-3.5 text-left w-40 whitespace-nowrap bg-slate-100 dark:bg-slate-800 border-b-2 border-slate-300 dark:border-slate-600">Achievement</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                <tbody>
                   {displayedGradeCards.map(grade => {
                     const isExpanded = expandedGradeId === grade.id;
                     const gradeActionList = grade.candidates.filter(
@@ -961,11 +956,11 @@ export default function ManagementAdmissionDesk({
                           onClick={() => !isEditingTargets && toggleExpandGrade(grade.id)}
                           className={`group transition-colors ${
                             !isEditingTargets ? "cursor-pointer hover:bg-slate-50/90 dark:hover:bg-slate-800/40" : ""
-                          } ${isExpanded ? "bg-indigo-50/40 dark:bg-indigo-950/20" : ""}`}
+                          } ${isExpanded ? "bg-indigo-50/40 dark:bg-indigo-950/20" : "even:bg-slate-50/40 dark:even:bg-slate-800/15"}`}
                         >
                           {/* Grade (Frozen left column) */}
                           <td
-                            className={`py-3 px-4 font-bold text-slate-900 dark:text-white whitespace-nowrap sticky left-0 z-10 border-r border-slate-100 dark:border-slate-800 ${
+                            className={`py-2.5 px-3.5 font-bold text-slate-900 dark:text-white whitespace-nowrap sticky left-0 z-10 border-b border-r border-slate-200 dark:border-slate-700 ${
                               isExpanded
                                 ? "bg-indigo-50 dark:bg-indigo-950"
                                 : "bg-white dark:bg-slate-900 group-hover:bg-slate-50 dark:group-hover:bg-slate-800"
@@ -982,7 +977,7 @@ export default function ManagementAdmissionDesk({
                           </td>
 
                           {/* Total Leads Count */}
-                          <td className="py-3 px-4 text-center font-mono font-bold tabular-nums">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums border-b border-r border-slate-200 dark:border-slate-700">
                             {grade.totalCount > 0 ? (
                               <span className="text-sky-700 dark:text-sky-400 text-sm">
                                 {grade.totalCount}
@@ -993,7 +988,7 @@ export default function ManagementAdmissionDesk({
                           </td>
 
                           {/* Confirmed Count */}
-                          <td className="py-3 px-4 text-center font-mono font-extrabold tabular-nums">
+                          <td className="py-2.5 px-3 text-center font-mono font-extrabold tabular-nums border-b border-r border-slate-200 dark:border-slate-700">
                             {grade.admittedCount > 0 ? (
                               <span className="text-emerald-700 dark:text-emerald-400 text-sm">
                                 {grade.admittedCount}
@@ -1004,7 +999,7 @@ export default function ManagementAdmissionDesk({
                           </td>
 
                           {/* Target */}
-                          <td className="py-3 px-4 text-center font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums border-b border-r border-slate-200 dark:border-slate-700">
                             {isEditingTargets ? (
                               <input
                                 type="number"
@@ -1022,7 +1017,7 @@ export default function ManagementAdmissionDesk({
                           </td>
 
                           {/* More to Go */}
-                          <td className="py-3 px-4 text-center font-mono font-bold tabular-nums">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums border-b border-r border-slate-200 dark:border-slate-700">
                             {remaining > 0 ? (
                               <span className="text-slate-700 dark:text-slate-200">{remaining}</span>
                             ) : grade.targetSeats === 0 && grade.admittedCount === 0 ? (
@@ -1039,7 +1034,7 @@ export default function ManagementAdmissionDesk({
                           </td>
 
                           {/* Admission Cancelled */}
-                          <td className="py-3 px-4 text-center font-mono font-bold tabular-nums">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold tabular-nums border-b border-r border-slate-200 dark:border-slate-700">
                             {grade.cancelledCount > 0 ? (
                               <span className="inline-flex items-center justify-center min-w-[24px] px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-extrabold">
                                 {grade.cancelledCount}
@@ -1050,7 +1045,7 @@ export default function ManagementAdmissionDesk({
                           </td>
 
                           {/* Achievement Progress */}
-                          <td className="py-3 px-4">
+                          <td className="py-2.5 px-3.5 border-b border-slate-200 dark:border-slate-700">
                             <div className="flex items-center gap-2">
                               <div className="flex-1 h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                                 <div
@@ -1076,7 +1071,7 @@ export default function ManagementAdmissionDesk({
                         {/* Expandable Grade Student Drawer */}
                         {isExpanded && (
                           <tr className="bg-slate-50/80 dark:bg-slate-800/30">
-                            <td colSpan={7} className="px-5 py-3.5">
+                            <td colSpan={7} className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700">
                               {gradeActionList.length === 0 ? (
                                 <p className="text-xs text-slate-500 dark:text-slate-400">
                                   No confirmed or cancelled admissions in {grade.name} for {yearShort}.
@@ -1142,17 +1137,17 @@ export default function ManagementAdmissionDesk({
 
                 {/* Grand Total Footer Row (Frozen bottom) */}
                 <tfoot className="sticky bottom-0 z-20">
-                  <tr className="bg-slate-100 dark:bg-slate-800 font-black text-slate-900 dark:text-white shadow-[inset_0_2px_0_0_rgba(203,213,225,1)] dark:shadow-[inset_0_2px_0_0_rgba(51,65,85,1)]">
-                    <td className="py-3.5 px-4 text-left uppercase tracking-wider text-xs sticky left-0 z-30 bg-slate-100 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700">
+                  <tr className="bg-slate-100 dark:bg-slate-800 font-black text-slate-900 dark:text-white">
+                    <td className="py-3 px-3.5 text-left uppercase tracking-wider text-xs sticky left-0 z-30 bg-slate-100 dark:bg-slate-800 border-t-2 border-r border-slate-300 dark:border-slate-600">
                       Total
                     </td>
-                    <td className="py-3.5 px-4 text-center font-mono text-sm text-sky-700 dark:text-sky-400 tabular-nums">
+                    <td className="py-3 px-3 text-center font-mono text-sm text-sky-700 dark:text-sky-400 tabular-nums border-t-2 border-r border-slate-300 dark:border-slate-600">
                       {trackerTotals.totalLeads}
                     </td>
-                    <td className="py-3.5 px-4 text-center font-mono text-sm text-emerald-700 dark:text-emerald-400 tabular-nums">
+                    <td className="py-3 px-3 text-center font-mono text-sm text-emerald-700 dark:text-emerald-400 tabular-nums border-t-2 border-r border-slate-300 dark:border-slate-600">
                       {trackerTotals.totalConfirmed}
                     </td>
-                    <td className="py-3.5 px-4 text-center font-mono text-sm tabular-nums">
+                    <td className="py-3 px-3 text-center font-mono text-sm tabular-nums border-t-2 border-r border-slate-300 dark:border-slate-600">
                       {isEditingTargets
                         ? GRADE_CONFIGS.filter(g => categoryTab === "ALL" || g.category === categoryTab).reduce(
                             (sum, g) => sum + (parseInt(draftTargets[g.id] || "0", 10) || 0),
@@ -1160,13 +1155,13 @@ export default function ManagementAdmissionDesk({
                           )
                         : trackerTotals.totalTarget}
                     </td>
-                    <td className="py-3.5 px-4 text-center font-mono text-sm text-amber-700 dark:text-amber-400 tabular-nums">
+                    <td className="py-3 px-3 text-center font-mono text-sm text-amber-700 dark:text-amber-400 tabular-nums border-t-2 border-r border-slate-300 dark:border-slate-600">
                       {trackerTotals.totalMoreToGo}
                     </td>
-                    <td className="py-3.5 px-4 text-center font-mono text-sm text-rose-700 dark:text-rose-400 tabular-nums">
+                    <td className="py-3 px-3 text-center font-mono text-sm text-rose-700 dark:text-rose-400 tabular-nums border-t-2 border-r border-slate-300 dark:border-slate-600">
                       {trackerTotals.totalCancelled}
                     </td>
-                    <td className="py-3.5 px-4">
+                    <td className="py-3 px-3.5 border-t-2 border-slate-300 dark:border-slate-600">
                       <div className="flex items-center gap-2">
                         <div className="flex-1 h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
                           <div

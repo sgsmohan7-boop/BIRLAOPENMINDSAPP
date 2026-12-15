@@ -135,7 +135,7 @@ export default function ManagementPortal({
   const [selectedClassForDetails, setSelectedClassForDetails] = useState<string | null>(null);
   const [confirmedAuditFilter, setConfirmedAuditFilter] = useState<"all" | "with_amount" | "needs_check" | "verified" | "flagged">("all");
   const [isConfirmedAuditOpen, setIsConfirmedAuditOpen] = useState<boolean>(true);
-  const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>("ALL");
+  const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>("2027-2028");
   const [academicYears, setAcademicYears] = useState<string[]>(() => {
     const enqYears = (Array.isArray(enquiries) ? enquiries : [])
       .map(e => (e?.academicYear || "").trim())
@@ -950,6 +950,7 @@ export default function ManagementPortal({
   type MetricCardType = "total" | "open" | "entrance" | "followup" | "confirmed" | "notInterested";
   const [selectedMetricCard, setSelectedMetricCard] = useState<MetricCardType | null>(null);
   const [metricDatePreset, setMetricDatePreset] = useState<"all" | "today" | "yesterday" | "last7" | "last30" | "thisMonth">("all");
+  const [metricDateMode, setMetricDateMode] = useState<"status" | "enquiry">("status");
   const [metricSingleDate, setMetricSingleDate] = useState<string>("");
   const [metricFromDate, setMetricFromDate] = useState<string>("");
   const [metricToDate, setMetricToDate] = useState<string>("");
@@ -1046,17 +1047,6 @@ export default function ManagementPortal({
     setTimeout(() => setDeleteToast(null), 3500);
   };
 
-  const deletedCount = useMemo(() => {
-    try {
-      const raw = localStorage.getItem("sgs_deleted_enquiry_ids");
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.length : 0;
-      }
-    } catch {}
-    return 0;
-  }, [safeEnquiries]);
-
   // Date Parsing & Utilities
   const parseEnquiryDateInfo = (dateStr: string) => {
     if (!dateStr) return { ymd: "", dmy: "", timestamp: 0 };
@@ -1090,6 +1080,105 @@ export default function ManagementPortal({
       };
     }
     return { ymd: "", dmy: clean, timestamp: 0 };
+  };
+
+  const parseFlexibleDateInfo = (rawStr: string | undefined, assumeDMYWhenAmbiguous = true) => {
+    if (!rawStr) return { ymd: "", dmy: "", timestamp: 0 };
+    const clean = rawStr.trim().split(/[\sT,]+/)[0]?.replace(/[\/\.]/g, "-") || "";
+    const parts = clean.split("-");
+    if (parts.length !== 3) return { ymd: "", dmy: "", timestamp: 0 };
+    const p0 = parseInt(parts[0], 10);
+    const p1 = parseInt(parts[1], 10);
+    const p2 = parseInt(parts[2], 10);
+    if (isNaN(p0) || isNaN(p1) || isNaN(p2)) return { ymd: "", dmy: "", timestamp: 0 };
+
+    let y = 0;
+    let m = 0;
+    let d = 0;
+    if (parts[0].length === 4) {
+      y = p0;
+      m = p1;
+      d = p2;
+    } else if (parts[2].length === 4) {
+      y = p2;
+      if (p0 > 12) {
+        d = p0;
+        m = p1;
+      } else if (p1 > 12) {
+        m = p0;
+        d = p1;
+      } else if (assumeDMYWhenAmbiguous) {
+        d = p0;
+        m = p1;
+      } else {
+        m = p0;
+        d = p1;
+      }
+    }
+    if (y < 2000 || m < 1 || m > 12 || d < 1 || d > 31) {
+      return { ymd: "", dmy: "", timestamp: 0 };
+    }
+    const dd = String(d).padStart(2, "0");
+    const mm = String(m).padStart(2, "0");
+    return {
+      ymd: `${y}-${mm}-${dd}`,
+      dmy: `${dd}-${mm}-${y}`,
+      timestamp: new Date(y, m - 1, d).getTime()
+    };
+  };
+
+  const getStatusUpdatedDateInfo = (item: CounsellingEnquiry, cardType: MetricCardType | null) => {
+    if (cardType === "entrance" && item.entranceTestDate) {
+      const parsedTestDate = parseFlexibleDateInfo(item.entranceTestDate, true);
+      if (parsedTestDate.ymd) return parsedTestDate;
+    }
+    const logs = Array.isArray(item.followUpLogs) ? item.followUpLogs : [];
+    const targetRegex =
+      cardType === "notInterested"
+        ? /not interested/i
+        : cardType === "entrance"
+          ? /entrance test/i
+          : /admission confirmed/i;
+    for (let i = logs.length - 1; i >= 0; i--) {
+      const log = logs[i];
+      if (log?.notes && targetRegex.test(log.notes) && log.timestamp) {
+        const parsedLog = parseEnquiryDateInfo(log.timestamp);
+        if (parsedLog.ymd) return parsedLog;
+      }
+    }
+    if ((cardType === "notInterested" || cardType === "entrance") && item.counsellorObservations) {
+      const obsLines = item.counsellorObservations.split("\n");
+      for (let i = obsLines.length - 1; i >= 0; i--) {
+        const line = obsLines[i];
+        if (targetRegex.test(line)) {
+          const match = line.match(/\[(\d{1,2}[-\/\.]\d{1,2}[-\/\.]\d{4})/);
+          if (match?.[1]) {
+            const parsedObs = parseEnquiryDateInfo(match[1]);
+            if (parsedObs.ymd) return parsedObs;
+          }
+        }
+      }
+    }
+    if (typeof item.updatedAtTimestamp === "number" && item.updatedAtTimestamp > 0) {
+      const dt = new Date(item.updatedAtTimestamp);
+      if (!isNaN(dt.getTime())) {
+        const y = dt.getFullYear();
+        const m = String(dt.getMonth() + 1).padStart(2, "0");
+        const d = String(dt.getDate()).padStart(2, "0");
+        return {
+          ymd: `${y}-${m}-${d}`,
+          dmy: `${d}-${m}-${y}`,
+          timestamp: new Date(y, dt.getMonth(), dt.getDate()).getTime()
+        };
+      }
+    }
+    if (item.updatedAt) {
+      const isSlash = item.updatedAt.includes("/");
+      const browserUsesDMY = new Date(2000, 0, 25).toLocaleDateString().startsWith("25");
+      const parsedUpd = parseFlexibleDateInfo(item.updatedAt, isSlash ? browserUsesDMY : true);
+      if (parsedUpd.ymd) return parsedUpd;
+    }
+    return parseEnquiryDateInfo(item.date);
   };
 
   const getTodayYMDStr = (): string => {
@@ -1135,6 +1224,7 @@ export default function ManagementPortal({
     setMetricFromDate("");
     setMetricToDate("");
     setMetricDatePreset("all");
+    setMetricDateMode(cardKey === "confirmed" || cardKey === "notInterested" || cardKey === "entrance" ? "status" : "enquiry");
     setMetricSearchQuery("");
     setMetricClassFilter("ALL");
     setMetricAdminCounsellor("ALL");
@@ -1207,8 +1297,9 @@ export default function ManagementPortal({
 
   // Filtered enquiries inside drill-down according to date presets / pickers / search
   const filteredMetricEnquiries = useMemo(() => {
+    const useStatusDate = (selectedMetricCard === "confirmed" || selectedMetricCard === "notInterested" || selectedMetricCard === "entrance") && metricDateMode === "status";
     return metricBaseEnquiries.filter(item => {
-      const parsed = parseEnquiryDateInfo(item.date);
+      const parsed = useStatusDate ? getStatusUpdatedDateInfo(item, selectedMetricCard) : parseEnquiryDateInfo(item.date);
 
       if (metricSingleDate) {
         if (parsed.ymd !== metricSingleDate && parsed.dmy !== metricSingleDate) return false;
@@ -1229,7 +1320,7 @@ export default function ManagementPortal({
       }
       return true;
     });
-  }, [metricBaseEnquiries, metricSingleDate, metricFromDate, metricToDate, metricClassFilter, metricSearchQuery]);
+  }, [metricBaseEnquiries, selectedMetricCard, metricDateMode, metricSingleDate, metricFromDate, metricToDate, metricClassFilter, metricSearchQuery]);
 
   const handleExportMetricCSV = () => {
     if (filteredMetricEnquiries.length === 0) return;
@@ -1732,36 +1823,23 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans p-4 md:p-6 space-y-6">
       {/* EXECUTIVE HEADER */}
-      <div className="sticky top-0 z-50 -mt-4 -mx-4 md:-mt-6 md:-mx-6 mb-6 bg-gradient-to-r from-[#FFF4E6] via-white to-[#FFF7ED] dark:from-slate-900 dark:via-slate-900 dark:to-slate-900 text-[#1C0D06] dark:text-white rounded-b-2xl p-6 shadow-md border-b-2 border-[#F3C89B] dark:border-slate-800 backdrop-blur-xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="px-2.5 py-0.5 rounded-full bg-[#FFF0DB] dark:bg-amber-950/60 text-[#800020] dark:text-amber-300 text-[10px] font-black tracking-wider uppercase border border-[#F3C89B] dark:border-amber-700/40">
-                Executive Leadership Desk
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-white dark:bg-slate-800 text-[#9A3412] dark:text-orange-300 text-[10px] font-bold border border-[#F3C89B] dark:border-slate-700">
-                Principal &amp; Director Command
-              </span>
-            </div>
-            <h1 className="text-xl md:text-2xl font-black tracking-tight mt-1 text-[#800020] dark:text-white">
-              Birla Open Minds International School — Management Portal
-            </h1>
-            <p className="text-xs text-[#5C2B10] dark:text-slate-300 font-medium">
-              Parent Meeting Voice Audits, Admissions Conversion Leaderboard &amp; Multi-Branch Governance.
-            </p>
-          </div>
+      <div className="sticky top-0 z-50 -mt-4 -mx-4 md:-mt-6 md:-mx-6 mb-6 bg-gradient-to-r from-[#FFF4E6] via-white to-[#FFF7ED] dark:from-slate-900 dark:via-slate-900 dark:to-slate-900 text-[#1C0D06] dark:text-white rounded-b-2xl px-4 py-3 md:px-5 md:py-3.5 shadow-md border-b-2 border-[#F3C89B] dark:border-slate-800 backdrop-blur-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-center min-w-0">
+          <h1 className="text-lg xl:text-xl font-black tracking-tight text-[#800020] dark:text-white whitespace-nowrap truncate">
+            Birla Open Minds International School
+          </h1>
         </div>
 
         {/* Executive Actions */}
-        <div className="flex items-center gap-2.5 flex-wrap self-start lg:self-auto">
+        <div className="flex items-center gap-2 flex-wrap lg:flex-nowrap shrink-0 self-start lg:self-auto">
           {onSyncRefresh && (
             <button
               type="button"
               onClick={onSyncRefresh}
-              className="px-3.5 py-2 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
+              className="px-2.5 py-1.5 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap"
               title="Refresh Executive Management Data & Stay on Page"
             >
-              <RefreshCw size={14} className="text-[#800020] dark:text-orange-400" />
+              <RefreshCw size={13} className="text-[#800020] dark:text-orange-400 shrink-0" />
               <span>Refresh Dept</span>
             </button>
           )}
@@ -1771,29 +1849,29 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             onClick={() => {
               window.location.href = "/?portal=counsellor";
             }}
-            className="px-3.5 py-2 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
+            className="px-2.5 py-1.5 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap"
             title="Switch to Admissions Counselling Portal"
           >
-            <GraduationCap size={14} className="text-[#800020] dark:text-orange-400" />
+            <GraduationCap size={13} className="text-[#800020] dark:text-orange-400 shrink-0" />
             <span>Counselling Dept</span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsDismissedLeadsModalOpen(true)}
-            className="px-3.5 py-2 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
+            className="px-2.5 py-1.5 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap"
             title="View Archived & Dismissed Leads across Online and Walk-ins"
           >
-            <FolderArchive size={14} className="text-[#800020] dark:text-orange-400" />
+            <FolderArchive size={13} className="text-[#800020] dark:text-orange-400 shrink-0" />
             <span>Dismissed Leads ({dismissedEntries.length})</span>
           </button>
 
           <button
             type="button"
             onClick={handleExportExecutiveReport}
-            className="px-3.5 py-2 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
+            className="px-2.5 py-1.5 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap"
           >
-            <Download size={14} className="text-[#800020] dark:text-orange-400" />
+            <Download size={13} className="text-[#800020] dark:text-orange-400 shrink-0" />
             <span>Export Executive Report (.txt)</span>
           </button>
 
@@ -1801,10 +1879,10 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             <button
               type="button"
               onClick={toggleTheme}
-              className="p-2.5 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 rounded-xl border border-[#F3C89B] dark:border-slate-700 transition-all shadow-xs cursor-pointer"
+              className="p-2 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 rounded-xl border border-[#F3C89B] dark:border-slate-700 transition-all shadow-xs cursor-pointer shrink-0"
               title="Toggle Theme"
             >
-              {theme === "dark" ? <Sun size={15} className="text-amber-400" /> : <Moon size={15} className="text-[#800020]" />}
+              {theme === "dark" ? <Sun size={14} className="text-amber-400" /> : <Moon size={14} className="text-[#800020]" />}
             </button>
           )}
 
@@ -1812,9 +1890,9 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             <button
               type="button"
               onClick={onLogout}
-              className="px-3.5 py-2 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
+              className="px-2.5 py-1.5 bg-white hover:bg-[#FFF0DB] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#800020] dark:text-slate-200 border border-[#F3C89B] dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap"
             >
-              <LogOut size={14} className="text-[#800020] dark:text-orange-400" />
+              <LogOut size={13} className="text-[#800020] dark:text-orange-400 shrink-0" />
               <span>Sign Out</span>
             </button>
           )}
@@ -1849,7 +1927,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             >
               All Years ({academicYearSummary.all.confirmed}/{academicYearSummary.all.totalLeads})
             </button>
-            {comparisonAcademicYears.map(yr => {
+            {comparisonAcademicYears.filter(yr => yr !== "2026-2027").map(yr => {
               const info = academicYearSummary.byYear[yr] || { confirmed: 0, totalLeads: 0 };
               const active = selectedAcademicYear === yr;
               return (
@@ -1873,7 +1951,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
           {/* Card 1: Total Enquiries */}
           <button
             type="button"
@@ -1893,11 +1971,6 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             </div>
             <div className="flex items-baseline justify-between mt-2">
               <p className="text-2xl font-black text-slate-800 dark:text-white">{admissionStats.total}</p>
-              {deletedCount > 0 && (
-                <span className="text-[10px] text-slate-400 font-semibold" title={`${deletedCount} records deleted/cancelled`}>
-                  ({deletedCount} deleted)
-                </span>
-              )}
             </div>
             <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-blue-600 dark:text-blue-400 font-bold">
               <span>📅 Date Breakdown</span>
@@ -2021,24 +2094,6 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
               <span>→</span>
             </div>
           </button>
-
-          {/* Card 7: Conversion Ratio */}
-          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm transition-all duration-200">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-bold">
-              <span>Conversion Ratio</span>
-              <GraduationCap size={16} className="text-orange-500" />
-            </div>
-            <div className="flex items-baseline justify-between mt-2">
-              <p className="text-2xl font-black text-slate-800 dark:text-white">
-                {confirmedAdmissions}
-                <span className="text-xs font-normal text-slate-400 ml-1">/ {totalEnquiries}</span>
-              </p>
-            </div>
-            <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px]">
-              <span className="text-slate-500 font-medium">Conversion Rate:</span>
-              <span className="font-black text-orange-600 dark:text-orange-400">{conversionRate}%</span>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -2382,7 +2437,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   <th className="py-3 px-4">Rank & Counsellor</th>
                   <th className="py-3 px-4">Staff ID</th>
-                  {selectedAcademicYear === "ALL" && comparisonAcademicYears.map(yr => (
+                  {selectedAcademicYear === "ALL" && comparisonAcademicYears.filter(yr => yr !== "2026-2027").map(yr => (
                     <th key={`th-${yr}`} className="py-3 px-3 text-center whitespace-nowrap">
                       AY {shortYearLabel(yr)}
                       <span className="block text-[9px] font-normal text-slate-400 normal-case">Conf / Leads</span>
@@ -2396,7 +2451,6 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                   </th>
                   <th className="py-3 px-4">Conversion Rate</th>
                   <th className="py-3 px-4 text-center">Voice Audits</th>
-                  <th className="py-3 px-4 text-center">Quality Rating</th>
                   <th className="py-3 px-4 text-center">Coaching Status</th>
                   <th className="py-3 px-4 text-right">Voice Audits & Feedback</th>
                 </tr>
@@ -2415,7 +2469,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                       <span>{c.name}</span>
                     </td>
                     <td className="py-3.5 px-4 font-mono text-slate-500 text-[11px]">{c.id}</td>
-                    {selectedAcademicYear === "ALL" && comparisonAcademicYears.map(yr => {
+                    {selectedAcademicYear === "ALL" && comparisonAcademicYears.filter(yr => yr !== "2026-2027").map(yr => {
                       const st = c.byYear[yr] || { totalLeads: 0, confirmed: 0, amount: 0 };
                       return (
                         <td key={`td-${c.id}-${yr}`} className="py-3.5 px-3 text-center font-mono tabular-nums">
@@ -2453,12 +2507,6 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                       <span className="text-slate-400 text-[10px]"> ({c.auditedSessions} done)</span>
                     </td>
                     <td className="py-3.5 px-4 text-center">
-                      <span className="inline-flex items-center gap-1 font-bold text-amber-500">
-                        <Star size={12} className="fill-current" />
-                        <span>{c.avgStars}</span>
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4 text-center">
                       <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
                         c.convRate >= 40
                           ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300"
@@ -2491,7 +2539,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                   <td className="py-3 px-4" colSpan={2}>
                     TOTAL ({counsellorLeaderboard.length} Counsellors)
                   </td>
-                  {selectedAcademicYear === "ALL" && comparisonAcademicYears.map(yr => {
+                  {selectedAcademicYear === "ALL" && comparisonAcademicYears.filter(yr => yr !== "2026-2027").map(yr => {
                     const st = leaderboardTotals.byYear[yr] || { totalLeads: 0, confirmed: 0 };
                     return (
                       <td key={`tfoot-${yr}`} className="py-3 px-3 text-center font-mono tabular-nums">
@@ -2509,7 +2557,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                   </td>
                   <td className="py-3 px-4 tabular-nums">{leaderboardTotals.convRate}%</td>
                   <td className="py-3 px-4 text-center font-mono tabular-nums">{leaderboardTotals.audioSessions}</td>
-                  <td className="py-3 px-4" colSpan={3} />
+                  <td className="py-3 px-4" colSpan={2} />
                 </tr>
               </tfoot>
             </table>
@@ -3397,6 +3445,57 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
             <div className="overflow-y-auto p-4 sm:p-6 space-y-4 flex-1 custom-scrollbar">
               {/* DATE FILTERS BAR (Matching Main Dashboard!) */}
               <div className="p-4 bg-slate-50 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-2xl space-y-3">
+                {(selectedMetricCard === "confirmed" || selectedMetricCard === "notInterested" || selectedMetricCard === "entrance") && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80 dark:border-slate-800">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider select-none">
+                        📆 Date Filter By:
+                      </span>
+                      <div className="inline-flex items-center bg-white dark:bg-slate-900 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs">
+                        <button
+                          type="button"
+                          onClick={() => setMetricDateMode("status")}
+                          className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                            metricDateMode === "status"
+                              ? selectedMetricCard === "notInterested"
+                                ? "bg-rose-600 text-white shadow-xs"
+                                : selectedMetricCard === "entrance"
+                                  ? "bg-purple-600 text-white shadow-xs"
+                                  : "bg-emerald-600 text-white shadow-xs"
+                              : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                          }`}
+                        >
+                          {selectedMetricCard === "notInterested"
+                            ? "Marked / Updated Date"
+                            : selectedMetricCard === "entrance"
+                              ? "Test / Updated Date"
+                              : "Confirmed Date"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMetricDateMode("enquiry")}
+                          className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                            metricDateMode === "enquiry"
+                              ? "bg-indigo-600 text-white shadow-xs"
+                              : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                          }`}
+                        >
+                          Enquiry Date
+                        </button>
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      {metricDateMode === "status"
+                        ? selectedMetricCard === "notInterested"
+                          ? "Filtering by Not Interested / Updated Date"
+                          : selectedMetricCard === "entrance"
+                            ? "Filtering by Entrance Test / Updated Date"
+                            : "Filtering by Admission Confirmed / Updated Date"
+                        : "Filtering by Original Enquiry Date"}
+                    </span>
+                  </div>
+                )}
+
                 {/* Quick Presets Row */}
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[11px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-wider select-none">
@@ -3618,8 +3717,36 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
 
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5">
                                   <Calendar size={11} className="text-slate-400" />
-                                  <span>{enq.date}</span>
+                                  <span>{selectedMetricCard === "confirmed" || selectedMetricCard === "notInterested" || selectedMetricCard === "entrance" ? `Enq: ${enq.date}` : enq.date}</span>
                                 </div>
+                                {(selectedMetricCard === "confirmed" || selectedMetricCard === "notInterested" || selectedMetricCard === "entrance") && (() => {
+                                  const statusDateInfo = getStatusUpdatedDateInfo(enq, selectedMetricCard);
+                                  if (!statusDateInfo.dmy || statusDateInfo.dmy === enq.date) return null;
+                                  return (
+                                    <div className={`text-[10px] font-bold flex items-center gap-1 mt-0.5 ${
+                                      selectedMetricCard === "notInterested"
+                                        ? "text-rose-700 dark:text-rose-400"
+                                        : selectedMetricCard === "entrance"
+                                          ? "text-purple-700 dark:text-purple-400"
+                                          : "text-emerald-700 dark:text-emerald-400"
+                                    }`}>
+                                      {selectedMetricCard === "notInterested" ? (
+                                        <XCircle size={10} className="shrink-0" />
+                                      ) : selectedMetricCard === "entrance" ? (
+                                        <GraduationCap size={10} className="shrink-0" />
+                                      ) : (
+                                        <CheckCircle2 size={10} className="shrink-0" />
+                                      )}
+                                      <span>
+                                        {selectedMetricCard === "notInterested"
+                                          ? `Marked: ${statusDateInfo.dmy}`
+                                          : selectedMetricCard === "entrance"
+                                            ? `Test: ${statusDateInfo.dmy}`
+                                            : `Conf: ${statusDateInfo.dmy}`}
+                                      </span>
+                                    </div>
+                                  );
+                                })()}
                               </td>
 
                               <td className="py-3 px-3.5">
