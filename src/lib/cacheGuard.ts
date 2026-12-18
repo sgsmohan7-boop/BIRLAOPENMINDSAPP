@@ -29,7 +29,7 @@ const DATA_CACHE_KEYS = [
 ];
 
 // Manual schema bump for dev + automatic per-build ID in production (vite.config.ts)
-const SCHEMA_EPOCH = "v2026_11_16_bomis_02";
+const SCHEMA_EPOCH = "v2026_12_18_bomis_03";
 
 export function runCacheEpochGuard(): void {
   if (typeof window === "undefined") return;

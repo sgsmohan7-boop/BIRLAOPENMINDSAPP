@@ -172,12 +172,19 @@ export default function ManagementPortal({
     }
   }, [counsellorAccounts]);
 
+  const isCounsellorAccountsControlled = Array.isArray(counsellorAccounts);
+
   useEffect(() => {
     const updateCounsellorsIfChanged = (next: CounsellorAccount[]) => {
       setLocalCounsellorAccounts(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     };
 
     const handleCounsellorSync = (e?: any) => {
+      if (e && "key" in e) {
+        if (!e.key || (e.key !== "it_command_counsellor_accounts" && e.key !== "sgs_counsellor_accounts")) {
+          return;
+        }
+      }
       if (e?.detail && Array.isArray(e.detail)) {
         updateCounsellorsIfChanged(mergeWithDefaultCounsellorAccounts(e.detail));
       } else {
@@ -203,47 +210,49 @@ export default function ManagementPortal({
       }
     }
 
-    // Direct real-time Firestore sync for instant cross-device updates
+    // Only attach direct Firestore listener / polling when not already controlled by root App.tsx
     let unsubFirestore: (() => void) | undefined;
-    if (isFirebaseConfigured()) {
-      try {
-        unsubFirestore = syncCollection<CounsellorAccount>(
-          "counsellor_accounts",
-          (items) => {
-            if (Array.isArray(items) && items.length > 0) {
-              const merged = mergeWithDefaultCounsellorAccounts(items);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    if (!isCounsellorAccountsControlled) {
+      if (isFirebaseConfigured()) {
+        try {
+          unsubFirestore = syncCollection<CounsellorAccount>(
+            "counsellor_accounts",
+            (items) => {
+              if (Array.isArray(items) && items.length > 0) {
+                const merged = mergeWithDefaultCounsellorAccounts(items);
+                updateCounsellorsIfChanged(merged);
+                saveCounsellorAccounts(merged);
+              }
+            },
+            []
+          );
+        } catch (err) {
+          console.warn("Management counsellor Firestore sync error:", err);
+        }
+      }
+
+      const fetchServer = async () => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        try {
+          const res = await fetch("/api/accounts");
+          if (res.ok) {
+            const json = await res.json();
+            if (json.success && Array.isArray(json.accounts?.counsellors)) {
+              const extraDeleted = Array.isArray(json.accounts.deletedCounsellors) ? json.accounts.deletedCounsellors : [];
+              const merged = mergeWithDefaultCounsellorAccounts(json.accounts.counsellors, extraDeleted);
               updateCounsellorsIfChanged(merged);
               saveCounsellorAccounts(merged);
             }
-          },
-          []
-        );
-      } catch (err) {
-        console.warn("Management counsellor Firestore sync error:", err);
-      }
+          }
+        } catch {}
+      };
+      fetchServer();
+      interval = setInterval(fetchServer, 30000);
     }
 
-    // Periodic fallback server pull (10s)
-    const fetchServer = async () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      try {
-        const res = await fetch("/api/accounts");
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && Array.isArray(json.accounts?.counsellors)) {
-            const extraDeleted = Array.isArray(json.accounts.deletedCounsellors) ? json.accounts.deletedCounsellors : [];
-            const merged = mergeWithDefaultCounsellorAccounts(json.accounts.counsellors, extraDeleted);
-            updateCounsellorsIfChanged(merged);
-            saveCounsellorAccounts(merged);
-          }
-        }
-      } catch {}
-    };
-    fetchServer();
-    const interval = setInterval(fetchServer, 30000);
-
     return () => {
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
       if (unsubFirestore) unsubFirestore();
       if (channel) channel.close();
       if (typeof window !== "undefined") {
@@ -251,7 +260,7 @@ export default function ManagementPortal({
         window.removeEventListener("storage", handleCounsellorSync);
       }
     };
-  }, []);
+  }, [isCounsellorAccountsControlled]);
 
   // Dismissed Leads & Walk-in Archive state
   const [isDismissedLeadsModalOpen, setIsDismissedLeadsModalOpen] = useState(false);

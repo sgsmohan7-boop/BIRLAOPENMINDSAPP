@@ -587,17 +587,25 @@ export default function CounsellingPortal({
   const [selectedDateChip, setSelectedDateChip] = useState<string | null>(null);
 
   // Parent Self Registration Kiosk State & Realtime Queue
+  const isParentEntriesControlled = Array.isArray(parentSelfEntriesProp) && typeof onParentSelfEntriesChange === "function";
+  const isCounsellorAccountsControlled = Array.isArray(counsellorAccounts);
   const [parentSelfEntries, setParentSelfEntries] = useState<ParentSelfEntry[]>(() =>
     (parentSelfEntriesProp && parentSelfEntriesProp.length > 0) ? parentSelfEntriesProp : loadParentSelfEntries()
   );
+  const parentSelfEntriesRef = React.useRef<ParentSelfEntry[]>(parentSelfEntries);
+  parentSelfEntriesRef.current = parentSelfEntries;
 
   React.useEffect(() => {
+    if (isParentEntriesControlled && isFirebaseConfigured() && (lastCloudSyncAt || (parentSelfEntriesProp && parentSelfEntriesProp.length > 0))) {
+      firestoreParentsSyncedRef.current = true;
+    }
     if (Array.isArray(parentSelfEntriesProp) && (parentSelfEntriesProp.length > 0 || firestoreParentsSyncedRef.current)) {
       const authoritative = filterNonDeletedParentEntries(deduplicateParentEntries(parentSelfEntriesProp, true));
+      parentSelfEntriesRef.current = authoritative;
       saveParentSelfEntries(authoritative);
       setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(authoritative) ? prev : authoritative));
     }
-  }, [parentSelfEntriesProp, filterNonDeletedParentEntries]);
+  }, [parentSelfEntriesProp, isParentEntriesControlled, lastCloudSyncAt, filterNonDeletedParentEntries]);
 
   // Safe enquiries source: unified deterministic cloud merger + linked sibling audio hydration
   const safeEnquiries = useMemo(() => {
@@ -698,6 +706,11 @@ export default function CounsellingPortal({
     };
 
     const handleCounsellorSync = (e?: any) => {
+      if (e && "key" in e) {
+        if (!e.key || (e.key !== "it_command_counsellor_accounts" && e.key !== "sgs_counsellor_accounts")) {
+          return;
+        }
+      }
       if (e?.detail && Array.isArray(e.detail)) {
         updateAccountsIfChanged(mergeWithDefaultCounsellorAccounts(e.detail));
       } else {
@@ -723,47 +736,49 @@ export default function CounsellingPortal({
       }
     }
 
-    // Direct real-time Firestore sync for instant cross-device updates
+    // Only attach direct Firestore listener / polling when not already controlled by root App.tsx
     let unsubFirestore: (() => void) | undefined;
-    if (isFirebaseConfigured()) {
-      try {
-        unsubFirestore = syncCollection<CounsellorAccount>(
-          "counsellor_accounts",
-          (items) => {
-            if (Array.isArray(items) && items.length > 0) {
-              const merged = mergeWithDefaultCounsellorAccounts(items);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    if (!isCounsellorAccountsControlled) {
+      if (isFirebaseConfigured()) {
+        try {
+          unsubFirestore = syncCollection<CounsellorAccount>(
+            "counsellor_accounts",
+            (items) => {
+              if (Array.isArray(items) && items.length > 0) {
+                const merged = mergeWithDefaultCounsellorAccounts(items);
+                updateAccountsIfChanged(merged);
+                saveCounsellorAccounts(merged);
+              }
+            },
+            []
+          );
+        } catch (err) {
+          console.warn("Counselling portal Firestore accounts sync notice:", err);
+        }
+      }
+
+      const fetchServer = async () => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        try {
+          const res = await fetch("/api/accounts");
+          if (res.ok) {
+            const json = await res.json();
+            if (json.success && Array.isArray(json.accounts?.counsellors)) {
+              const extraDeleted = Array.isArray(json.accounts.deletedCounsellors) ? json.accounts.deletedCounsellors : [];
+              const merged = mergeWithDefaultCounsellorAccounts(json.accounts.counsellors, extraDeleted);
               updateAccountsIfChanged(merged);
               saveCounsellorAccounts(merged);
             }
-          },
-          []
-        );
-      } catch (err) {
-        console.warn("Counselling portal Firestore accounts sync notice:", err);
-      }
+          }
+        } catch {}
+      };
+      fetchServer();
+      interval = setInterval(fetchServer, 30000);
     }
 
-    // Periodic fallback server pull (30s, active tabs only)
-    const fetchServer = async () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      try {
-        const res = await fetch("/api/accounts");
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && Array.isArray(json.accounts?.counsellors)) {
-            const extraDeleted = Array.isArray(json.accounts.deletedCounsellors) ? json.accounts.deletedCounsellors : [];
-            const merged = mergeWithDefaultCounsellorAccounts(json.accounts.counsellors, extraDeleted);
-            updateAccountsIfChanged(merged);
-            saveCounsellorAccounts(merged);
-          }
-        }
-      } catch {}
-    };
-    fetchServer();
-    const interval = setInterval(fetchServer, 30000);
-
     return () => {
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
       if (unsubFirestore) unsubFirestore();
       if (channel) channel.close();
       if (typeof window !== "undefined") {
@@ -771,7 +786,7 @@ export default function CounsellingPortal({
         window.removeEventListener("storage", handleCounsellorSync);
       }
     };
-  }, []);
+  }, [isCounsellorAccountsControlled]);
 
   // Active Counsellor resolution with tab-isolated URL param & sessionStorage precedence
   const [selectedCounsellorIdOverride] = useState<string | null>(() => {
@@ -1126,14 +1141,14 @@ export default function CounsellingPortal({
         if (res.ok) {
           const json = await res.json();
           if (json.success && Array.isArray(json.entries) && !firestoreParentsSyncedRef.current) {
-            let mergedOut: ParentSelfEntry[] | null = null;
-            setParentSelfEntries(prev => {
-              const combined = deduplicateParentEntries([...(prev || []), ...json.entries]);
+            const current = parentSelfEntriesRef.current || [];
+            const combined = deduplicateParentEntries([...current, ...json.entries]);
+            if (JSON.stringify(current) !== JSON.stringify(combined)) {
+              parentSelfEntriesRef.current = combined;
               saveParentSelfEntries(combined);
-              mergedOut = combined;
-              return combined;
-            });
-            if (mergedOut) notifyParentEntriesChanged(mergedOut);
+              setParentSelfEntries(combined);
+              notifyParentEntriesChanged(combined);
+            }
           }
         }
       } catch {}
@@ -1192,9 +1207,10 @@ export default function CounsellingPortal({
   // Real-time Firestore sync & server sync for parent self-entries
   React.useEffect(() => {
     let unsubscribeFirestore: (() => void) | undefined;
+    const managedByRootCloud = isParentEntriesControlled && isFirebaseConfigured();
 
     const attachFirestoreListener = () => {
-      if (unsubscribeFirestore) return;
+      if (managedByRootCloud || unsubscribeFirestore) return;
       if (isFirebaseConfigured()) {
         try {
           unsubscribeFirestore = syncCollection(
@@ -1212,19 +1228,20 @@ export default function CounsellingPortal({
                   } catch {}
                 }
 
-                setParentSelfEntries(prev => {
-                  const currentLocal = prev || [];
-                  if (!meta?.fromCache) {
-                    pushUnsyncedParentEntriesToCloud(firestoreEntries, currentLocal);
-                  }
-                  const authoritative = filterNonDeletedParentEntries(
-                    firestoreEntries.length > 0
-                      ? deduplicateParentEntries(firestoreEntries, true)
-                      : deduplicateParentEntries(currentLocal, Boolean(firestoreParentsSyncedRef.current))
-                  );
+                const currentLocal = parentSelfEntriesRef.current || [];
+                if (!meta?.fromCache) {
+                  pushUnsyncedParentEntriesToCloud(firestoreEntries, currentLocal);
+                }
+                const authoritative = filterNonDeletedParentEntries(
+                  firestoreEntries.length > 0
+                    ? deduplicateParentEntries(firestoreEntries, true)
+                    : deduplicateParentEntries(currentLocal, Boolean(firestoreParentsSyncedRef.current))
+                );
+                if (JSON.stringify(currentLocal) !== JSON.stringify(authoritative)) {
+                  parentSelfEntriesRef.current = authoritative;
                   saveParentSelfEntries(authoritative);
-                  return JSON.stringify(currentLocal) === JSON.stringify(authoritative) ? prev : authoritative;
-                });
+                  setParentSelfEntries(authoritative);
+                }
               }
             },
             []
@@ -1237,9 +1254,10 @@ export default function CounsellingPortal({
 
     const fetchServerEntries = async (includeFirestoreCheck = false) => {
       if (typeof document !== "undefined" && document.hidden) return;
+      if (managedByRootCloud && !includeFirestoreCheck) return;
 
-      // 1. Ensure self-healing real-time onSnapshot listener is attached; only run server query when explicitly requested
-      if (isFirebaseConfigured()) {
+      // 1. Ensure self-healing real-time onSnapshot listener is attached when uncontrolled; only run server query when explicitly requested
+      if (isFirebaseConfigured() && !managedByRootCloud) {
         attachFirestoreListener();
         if (includeFirestoreCheck) {
           try {
@@ -1247,6 +1265,7 @@ export default function CounsellingPortal({
             if (Array.isArray(serverEntries)) {
               firestoreParentsSyncedRef.current = true;
               const authoritative = filterNonDeletedParentEntries(deduplicateParentEntries(serverEntries, true));
+              parentSelfEntriesRef.current = authoritative;
               saveParentSelfEntries(authoritative);
               setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(authoritative) ? prev : authoritative));
               notifyParentEntriesChanged(authoritative);
@@ -1256,22 +1275,19 @@ export default function CounsellingPortal({
       }
 
       // 2. Express API fallback (only when Firestore realtime listener hasn't delivered authoritative state yet)
-      if (!firestoreParentsSyncedRef.current) {
+      if (!firestoreParentsSyncedRef.current && !isFirebaseConfigured()) {
         try {
           const res = await fetch("/api/parent-self-entry");
           if (res.ok) {
             const json = await res.json();
             if (json.success && Array.isArray(json.entries) && !firestoreParentsSyncedRef.current) {
-              let nextCombined: ParentSelfEntry[] | null = null;
-              setParentSelfEntries(prev => {
-                const combined = deduplicateParentEntries([...(prev || []), ...json.entries]);
-                if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
+              const current = parentSelfEntriesRef.current || [];
+              const combined = deduplicateParentEntries([...current, ...json.entries]);
+              if (JSON.stringify(current) !== JSON.stringify(combined)) {
+                parentSelfEntriesRef.current = combined;
                 saveParentSelfEntries(combined);
-                nextCombined = combined;
-                return combined;
-              });
-              if (nextCombined) {
-                notifyParentEntriesChanged(nextCombined);
+                setParentSelfEntries(combined);
+                notifyParentEntriesChanged(combined);
               }
             }
           }
@@ -1279,68 +1295,70 @@ export default function CounsellingPortal({
       }
     };
 
-    attachFirestoreListener();
-    fetchServerEntries(false);
-
-    // Express server poll fallback (zero Firestore read cost — keeps parent QR tickets flowing when offline)
-    const interval = setInterval(() => fetchServerEntries(false), 8000);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    if (!managedByRootCloud) {
+      attachFirestoreListener();
+      if (!isFirebaseConfigured()) {
+        fetchServerEntries(false);
+        interval = setInterval(() => fetchServerEntries(false), 10000);
+      }
+    }
 
     const handleRealtimeEntry = (evt?: any) => {
       const incoming = evt?.detail || evt?.entry;
       if (firestoreParentsSyncedRef.current) {
         if (incoming && incoming.id) {
-          let nextCombined: ParentSelfEntry[] | null = null;
-          setParentSelfEntries(prev => {
-            const combined = deduplicateParentEntries([incoming, ...(prev || [])], true);
-            if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
+          const current = parentSelfEntriesRef.current || [];
+          const combined = deduplicateParentEntries([incoming, ...current], true);
+          if (JSON.stringify(current) !== JSON.stringify(combined)) {
+            parentSelfEntriesRef.current = combined;
             saveParentSelfEntries(combined);
-            nextCombined = combined;
-            return combined;
-          });
-          if (nextCombined) notifyParentEntriesChanged(nextCombined);
+            setParentSelfEntries(combined);
+            notifyParentEntriesChanged(combined);
+          }
         }
         return;
       }
 
       const localStored = loadParentSelfEntries();
       if (incoming || localStored.length > 0) {
-        let nextCombined: ParentSelfEntry[] | null = null;
-        setParentSelfEntries(prev => {
-          const pool = [...(prev || []), ...localStored];
-          if (incoming && incoming.id) pool.unshift(incoming);
-          const combined = deduplicateParentEntries(pool);
-          if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
+        const current = parentSelfEntriesRef.current || [];
+        const pool = [...current, ...localStored];
+        if (incoming && incoming.id) pool.unshift(incoming);
+        const combined = deduplicateParentEntries(pool);
+        if (JSON.stringify(current) !== JSON.stringify(combined)) {
+          parentSelfEntriesRef.current = combined;
           saveParentSelfEntries(combined);
-          nextCombined = combined;
-          return combined;
-        });
-        if (nextCombined) notifyParentEntriesChanged(nextCombined);
+          setParentSelfEntries(combined);
+          notifyParentEntriesChanged(combined);
+        }
       }
     };
 
     const handleStorageSync = (evt: StorageEvent) => {
       if (firestoreParentsSyncedRef.current) return;
-      if (evt.key && evt.key !== "sgs_parent_self_entries") return;
+      if (evt.key !== "sgs_parent_self_entries") return;
       const localStored = loadParentSelfEntries();
       if (localStored.length > 0) {
-        let nextCombined: ParentSelfEntry[] | null = null;
-        setParentSelfEntries(prev => {
-          const combined = deduplicateParentEntries([...(prev || []), ...localStored]);
-          if (JSON.stringify(prev) === JSON.stringify(combined)) return prev;
-          nextCombined = combined;
-          return combined;
-        });
-        if (nextCombined) notifyParentEntriesChanged(nextCombined);
+        const current = parentSelfEntriesRef.current || [];
+        const combined = deduplicateParentEntries([...current, ...localStored]);
+        if (JSON.stringify(current) !== JSON.stringify(combined)) {
+          parentSelfEntriesRef.current = combined;
+          setParentSelfEntries(combined);
+          notifyParentEntriesChanged(combined);
+        }
       }
     };
 
     const handleQuotaCleared = () => {
-      attachFirestoreListener();
-      fetchServerEntries(false);
+      if (!managedByRootCloud) {
+        attachFirestoreListener();
+        fetchServerEntries(false);
+      }
     };
 
     const handleVisibilityChange = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
+      if (typeof document !== "undefined" && !document.hidden && !managedByRootCloud) {
         fetchServerEntries(false);
       }
     };
@@ -1363,7 +1381,7 @@ export default function CounsellingPortal({
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
       if (unsubscribeFirestore) unsubscribeFirestore();
       if (bc) bc.close();
       window.removeEventListener("parent_self_entry_added", handleRealtimeEntry);
@@ -1371,7 +1389,7 @@ export default function CounsellingPortal({
       window.removeEventListener("firestore-quota-cleared", handleQuotaCleared);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, []);
+  }, [isParentEntriesControlled, filterNonDeletedParentEntries, notifyParentEntriesChanged, pushUnsyncedParentEntriesToCloud]);
 
   const isSkippedForCounsellor = (e: ParentSelfEntry, counsellorId?: string): boolean => {
     if (!e || !counsellorId) return false;
@@ -3296,12 +3314,7 @@ export default function CounsellingPortal({
   // Live Management Targets & Campus Admission Count (synced via Firestore system_metadata/admission_targets)
   const [isTargetModalOpen, setIsTargetModalOpen] = useState(false);
   const [targetModalCategory, setTargetModalCategory] = useState<string>("ALL");
-  const [targetModalYear, setTargetModalYear] = useState<string>(() => {
-    const has2728 = safeEnquiries.some(e => (e.academicYear || "").trim() === "2027-2028");
-    if (has2728) return "2027-2028";
-    const has2627 = safeEnquiries.some(e => !e.academicYear || (e.academicYear || "").trim() === "2026-2027");
-    return has2627 ? "2026-2027" : "2027-2028";
-  });
+  const [targetModalYear, setTargetModalYear] = useState<string>("2027-2028");
   const [academicYears, setAcademicYears] = useState<string[]>(() => {
     const enqYears = safeEnquiries.map(e => (e.academicYear || "").trim()).filter(Boolean);
     return loadSavedAcademicYears(enqYears);
@@ -3311,11 +3324,16 @@ export default function CounsellingPortal({
 
   useEffect(() => {
     return subscribeAdmissionTargets((merged, meta) => {
-      setTargetsByYear(merged);
-      setAcademicYears(prev =>
-        mergeAcademicYearsList(prev, meta?.academicYears, Object.keys(merged))
-      );
-      if (meta) setTargetsSyncMeta(meta);
+      setTargetsByYear(prev => (JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged));
+      setAcademicYears(prev => {
+        const next = mergeAcademicYearsList(prev, meta?.academicYears, Object.keys(merged));
+        return next.length === prev.length && next.every((v, i) => v === prev[i]) ? prev : next;
+      });
+      if (meta) {
+        setTargetsSyncMeta(prev =>
+          prev?.updatedAt === meta.updatedAt && prev?.updatedBy === meta.updatedBy ? prev : meta
+        );
+      }
     });
   }, []);
 
@@ -5272,11 +5290,11 @@ Warm regards,
       }
 
       if (restoredTokens.length > 0) {
-        setParentSelfEntries(prev => {
-          const combined = deduplicateParentEntries([...restoredTokens, ...(prev || [])]);
-          saveParentSelfEntries(combined);
-          return combined;
-        });
+        const combined = deduplicateParentEntries([...restoredTokens, ...(parentSelfEntriesRef.current || [])]);
+        parentSelfEntriesRef.current = combined;
+        saveParentSelfEntries(combined);
+        setParentSelfEntries(combined);
+        notifyParentEntriesChanged(combined);
         for (const t of restoredTokens) {
           if (t && t.id) {
             fetch("/api/parent-self-entry", {
@@ -12619,48 +12637,56 @@ Warm regards,
       )}
 
       {/* Android & Desktop App Deployment Center Modal */}
-      <AppInstallModal
-        isOpen={isAppInstallModalOpen}
-        onClose={() => setIsAppInstallModalOpen(false)}
-      />
+      {isAppInstallModalOpen && (
+        <AppInstallModal
+          isOpen={isAppInstallModalOpen}
+          onClose={() => setIsAppInstallModalOpen(false)}
+        />
+      )}
 
       {/* 1-Click WhatsApp Counselling & Admissions Report Modal */}
-      <CounsellingReportModal
-        isOpen={isReportModalOpen}
-        onClose={() => setIsReportModalOpen(false)}
-        enquiries={userRole === "Counsellor" ? counsellorScopeEnquiries : safeEnquiries}
-        currentCounsellorName={activeCounsellor?.name}
-        userRole={userRole}
-      />
+      {isReportModalOpen && (
+        <CounsellingReportModal
+          isOpen={isReportModalOpen}
+          onClose={() => setIsReportModalOpen(false)}
+          enquiries={userRole === "Counsellor" ? counsellorScopeEnquiries : safeEnquiries}
+          currentCounsellorName={activeCounsellor?.name}
+          userRole={userRole}
+        />
+      )}
 
       {/* Reception Self-Registration Parent Kiosk Modal */}
-      <ParentKioskModal
-        isOpen={isParentKioskModalOpen}
-        onClose={() => setIsParentKioskModalOpen(false)}
-        onSubmitParentEntry={handleAddParentSelfEntry}
-        defaultMode={parentKioskDefaultMode}
-      />
+      {isParentKioskModalOpen && (
+        <ParentKioskModal
+          isOpen={isParentKioskModalOpen}
+          onClose={() => setIsParentKioskModalOpen(false)}
+          onSubmitParentEntry={handleAddParentSelfEntry}
+          defaultMode={parentKioskDefaultMode}
+        />
+      )}
 
       {/* Walk-in Reception Parent Queue & Claim Modal */}
-      <ReceptionQueueModal
-        isOpen={isReceptionQueueModalOpen}
-        onClose={() => setIsReceptionQueueModalOpen(false)}
-        entries={parentSelfEntries}
-        onClaimEntry={handleClaimAndAutoFill}
-        onDismissEntry={handleDismissParentEntry}
-        onDeleteClaimedEntry={handlePermanentDeleteEntry}
-        onClearAllClaimedEntries={handleClearAllClaimed}
-        onOpenQrPoster={() => {
-          setIsReceptionQueueModalOpen(false);
-          setParentKioskDefaultMode("print_qr");
-          setIsParentKioskModalOpen(true);
-        }}
-        currentCounsellorName={activeCounsellor?.name}
-        currentCounsellorId={activeCounsellor?.id}
-        userRole={userRole}
-        isCloudSynced={firestoreParentsSyncedRef.current}
-        lockedByPendingClaim={lockedByPendingClaimProp}
-      />
+      {isReceptionQueueModalOpen && (
+        <ReceptionQueueModal
+          isOpen={isReceptionQueueModalOpen}
+          onClose={() => setIsReceptionQueueModalOpen(false)}
+          entries={parentSelfEntries}
+          onClaimEntry={handleClaimAndAutoFill}
+          onDismissEntry={handleDismissParentEntry}
+          onDeleteClaimedEntry={handlePermanentDeleteEntry}
+          onClearAllClaimedEntries={handleClearAllClaimed}
+          onOpenQrPoster={() => {
+            setIsReceptionQueueModalOpen(false);
+            setParentKioskDefaultMode("print_qr");
+            setIsParentKioskModalOpen(true);
+          }}
+          currentCounsellorName={activeCounsellor?.name}
+          currentCounsellorId={activeCounsellor?.id}
+          userRole={userRole}
+          isCloudSynced={firestoreParentsSyncedRef.current}
+          lockedByPendingClaim={lockedByPendingClaimProp}
+        />
+      )}
 
       {/* Day-Wise, Weekly & Monthly Token List Report Modal */}
       {isTokenListReportModalOpen && (
@@ -14141,7 +14167,9 @@ Warm regards,
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
                   Academic Year:
                 </span>
-                {academicYears.map(yr => {
+                {academicYears
+                  .filter(yr => yr !== "2026-2027" && yr !== "2028-2029")
+                  .map(yr => {
                   const info = counsellorTargetTracker.yearBreakdown[yr] || { total: 0, confirmed: 0 };
                   const active = targetModalYear === yr;
                   return (

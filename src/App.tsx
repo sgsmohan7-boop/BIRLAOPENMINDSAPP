@@ -355,15 +355,14 @@ export default function App() {
         if (pRes.ok) {
           const pJson = await pRes.json();
           if (pJson.success && Array.isArray(pJson.entries) && active && cloudParentsRef.current === null) {
-            setParentSelfEntries(prev => {
-              const map = new Map<string, ParentSelfEntry>();
-              [...(prev || []), ...pJson.entries].forEach((e: ParentSelfEntry) => {
-                if (e && e.id) map.set(e.id, { ...map.get(e.id), ...e });
-              });
-              const merged = Array.from(map.values());
-              saveParentSelfEntries(merged);
-              return merged;
+            const map = new Map<string, ParentSelfEntry>();
+            [...(parentSelfEntriesRef.current || []), ...pJson.entries].forEach((e: ParentSelfEntry) => {
+              if (e && e.id) map.set(e.id, { ...map.get(e.id), ...e });
             });
+            const merged = Array.from(map.values());
+            parentSelfEntriesRef.current = merged;
+            saveParentSelfEntries(merged);
+            setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged));
           }
         }
       } catch {}
@@ -386,17 +385,16 @@ export default function App() {
               const eNo = (e.enquiryNo || "").toLowerCase();
               return (!eId || !deletedSet.has(eId)) && (!eNo || !deletedSet.has(eNo));
             });
-            setCounsellingEnquiries(prev => {
-              const prevFiltered = (prev || []).filter((e: any) => {
-                if (!e) return false;
-                const eId = (e.id || "").toLowerCase();
-                const eNo = (e.enquiryNo || "").toLowerCase();
-                return (!eId || !deletedSet.has(eId)) && (!eNo || !deletedSet.has(eNo));
-              });
-              const combined = deduplicateEnquiries([...serverEnquiries, ...prevFiltered]);
-              saveCounselling(combined);
-              return combined;
+            const prevFiltered = (counsellingEnquiriesRef.current || []).filter((e: any) => {
+              if (!e) return false;
+              const eId = (e.id || "").toLowerCase();
+              const eNo = (e.enquiryNo || "").toLowerCase();
+              return (!eId || !deletedSet.has(eId)) && (!eNo || !deletedSet.has(eNo));
             });
+            const combined = deduplicateEnquiries([...serverEnquiries, ...prevFiltered]);
+            counsellingEnquiriesRef.current = combined;
+            saveCounselling(combined);
+            setCounsellingEnquiries(prev => (JSON.stringify(prev) === JSON.stringify(combined) ? prev : combined));
           }
         }
       } catch (e) {
@@ -791,18 +789,17 @@ export default function App() {
 
         cloudFormsRef.current = cleanCloudForms;
         const effectiveParents = cloudParentsRef.current ?? loadParentSelfEntries();
-
-        setCounsellingEnquiries(prev => {
-          const baseLocal = prev && prev.length > 0 ? prev : loadCounselling();
-          const unified = computeCloudAuthoritativeEnquiries(
-            cleanCloudForms,
-            effectiveParents,
-            baseLocal,
-            deletedFormsLoadedRef.current
-          );
-          saveCounselling(unified);
-          return unified;
-        });
+        const prevEnq = counsellingEnquiriesRef.current || [];
+        const baseLocal = prevEnq.length > 0 ? prevEnq : loadCounselling();
+        const unified = computeCloudAuthoritativeEnquiries(
+          cleanCloudForms,
+          effectiveParents,
+          baseLocal,
+          deletedFormsLoadedRef.current
+        );
+        counsellingEnquiriesRef.current = unified;
+        saveCounselling(unified);
+        setCounsellingEnquiries(prev => (JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified));
 
         cloudSyncVerifiedRef.current = true;
         setLastCloudSyncAt(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
@@ -901,11 +898,11 @@ export default function App() {
                 const eNo = (e.enquiryNo || "").toLowerCase();
                 return (!eId || !deletedSet.has(eId)) && (!eNo || !deletedSet.has(eNo));
               });
-              setCounsellingEnquiries(prev => {
-                const combined = deduplicateEnquiries([...(prev || []), ...serverItems]);
-                saveCounselling(combined);
-                return combined;
-              });
+              const currentEnq = counsellingEnquiriesRef.current || [];
+              const combined = deduplicateEnquiries([...currentEnq, ...serverItems]);
+              counsellingEnquiriesRef.current = combined;
+              saveCounselling(combined);
+              setCounsellingEnquiries(prev => (JSON.stringify(prev) === JSON.stringify(combined) ? prev : combined));
             }
           }
         } catch (_) {}
@@ -967,6 +964,7 @@ export default function App() {
   const sweptAudioKeysRef = React.useRef<Set<string>>(new Set());
   const r2KeyCacheRef = React.useRef<{ keys: Set<string>; fetchedAt: number } | null>(null);
   const recoverySweepRunningRef = React.useRef<boolean>(false);
+  const lastRecoverySweepSigRef = React.useRef<string>("");
 
   useEffect(() => {
     const unsubQueue = subscribeBackgroundAudioQueue((snap) => {
@@ -986,118 +984,117 @@ export default function App() {
         setBgAudioCompletedBanner(null);
       }, 4500);
 
-      setCounsellingEnquiries((current) => {
-        let changed = false;
-        const changedItems: CounsellingEnquiry[] = [];
-        const targetNoLower = (res.enquiryNo || "").trim().toLowerCase();
-        const targetFileLower = (res.fileName || "").trim().toLowerCase();
-        const targetRecLower = (res.recordingId || "").trim().toLowerCase();
-        const targetStorageLower = (res.storageKey || "").trim().toLowerCase();
+      const current = counsellingEnquiriesRef.current || [];
+      let changed = false;
+      const changedItems: CounsellingEnquiry[] = [];
+      const targetNoLower = (res.enquiryNo || "").trim().toLowerCase();
+      const targetFileLower = (res.fileName || "").trim().toLowerCase();
+      const targetRecLower = (res.recordingId || "").trim().toLowerCase();
+      const targetStorageLower = (res.storageKey || "").trim().toLowerCase();
 
-        const updatedList = current.map((item) => {
-          if (!item || !item.audioRecording) return item;
-          const rec = item.audioRecording as any;
-          const itemNoLower = (item.enquiryNo || "").trim().toLowerCase();
-          const itemRecNoLower = (rec.enquiryNo || "").trim().toLowerCase();
-          const itemFileLower = (rec.fileName || "").trim().toLowerCase();
-          const itemRecIdLower = (rec.id || "").trim().toLowerCase();
-          const itemStorageLower = (rec.storageKey || "").trim().toLowerCase();
+      const updatedList = current.map((item) => {
+        if (!item || !item.audioRecording) return item;
+        const rec = item.audioRecording as any;
+        const itemNoLower = (item.enquiryNo || "").trim().toLowerCase();
+        const itemRecNoLower = (rec.enquiryNo || "").trim().toLowerCase();
+        const itemFileLower = (rec.fileName || "").trim().toLowerCase();
+        const itemRecIdLower = (rec.id || "").trim().toLowerCase();
+        const itemStorageLower = (rec.storageKey || "").trim().toLowerCase();
 
-          const matches =
-            (res.enquiryId && item.id === res.enquiryId) ||
-            (targetNoLower && targetNoLower !== "enq-pending" && (itemNoLower === targetNoLower || itemRecNoLower === targetNoLower)) ||
-            (targetFileLower && itemFileLower === targetFileLower) ||
-            (targetStorageLower && (itemStorageLower === targetStorageLower || itemRecIdLower === targetStorageLower)) ||
-            (targetRecLower && (itemRecIdLower === targetRecLower || itemRecIdLower === `${targetRecLower}-sib` || itemStorageLower === targetRecLower));
+        const matches =
+          (res.enquiryId && item.id === res.enquiryId) ||
+          (targetNoLower && targetNoLower !== "enq-pending" && (itemNoLower === targetNoLower || itemRecNoLower === targetNoLower)) ||
+          (targetFileLower && itemFileLower === targetFileLower) ||
+          (targetStorageLower && (itemStorageLower === targetStorageLower || itemRecIdLower === targetStorageLower)) ||
+          (targetRecLower && (itemRecIdLower === targetRecLower || itemRecIdLower === `${targetRecLower}-sib` || itemStorageLower === targetRecLower));
 
-          if (!matches) return item;
+        if (!matches) return item;
 
-          changed = true;
-          const safeDur = sanitizeAudioDuration(rec.durationSeconds ?? res.durationSeconds, 0);
-          const nextRec: any = {
-            ...rec,
-            durationSeconds: safeDur,
-            ...(safeDur > 0 && (!rec.durationFormatted || rec.durationFormatted === "00:00")
-              ? { durationFormatted: formatAudioDuration(safeDur) }
-              : {}),
-            fileName: rec.fileName || res.fileName,
-            storageKey: rec.storageKey || res.storageKey || rec.id || res.recordingId,
-            ...(res.r2Synced ? { cloudR2Synced: true } : {}),
-            ...(res.serverAudioUrl
-              ? {
-                  audioUrl: res.serverAudioUrl,
-                  driveFileUrl:
-                    typeof rec.driveFileUrl === "string" && /^https?:\/\//i.test(rec.driveFileUrl)
-                      ? rec.driveFileUrl
-                      : res.serverAudioUrl,
-                  driveFileId: rec.driveFileId || res.recordingId
-                }
-              : {}),
-            ...(res.driveFileId ? { driveFileId: res.driveFileId } : {}),
-            ...(res.driveFileUrl ? { driveFileUrl: res.driveFileUrl } : {}),
-            ...(res.driveSyncedAt ? { driveSyncedAt: res.driveSyncedAt } : {}),
-            ...(res.enhancedTranscript ? { meetingTextSummary: res.enhancedTranscript } : {})
-          };
-          delete nextRec.queuedBackgroundUpload;
-          delete nextRec.cloudUploadedThisSession;
+        changed = true;
+        const safeDur = sanitizeAudioDuration(rec.durationSeconds ?? res.durationSeconds, 0);
+        const nextRec: any = {
+          ...rec,
+          durationSeconds: safeDur,
+          ...(safeDur > 0 && (!rec.durationFormatted || rec.durationFormatted === "00:00")
+            ? { durationFormatted: formatAudioDuration(safeDur) }
+            : {}),
+          fileName: rec.fileName || res.fileName,
+          storageKey: rec.storageKey || res.storageKey || rec.id || res.recordingId,
+          ...(res.r2Synced ? { cloudR2Synced: true } : {}),
+          ...(res.serverAudioUrl
+            ? {
+                audioUrl: res.serverAudioUrl,
+                driveFileUrl:
+                  typeof rec.driveFileUrl === "string" && /^https?:\/\//i.test(rec.driveFileUrl)
+                    ? rec.driveFileUrl
+                    : res.serverAudioUrl,
+                driveFileId: rec.driveFileId || res.recordingId
+              }
+            : {}),
+          ...(res.driveFileId ? { driveFileId: res.driveFileId } : {}),
+          ...(res.driveFileUrl ? { driveFileUrl: res.driveFileUrl } : {}),
+          ...(res.driveSyncedAt ? { driveSyncedAt: res.driveSyncedAt } : {}),
+          ...(res.enhancedTranscript ? { meetingTextSummary: res.enhancedTranscript } : {})
+        };
+        delete nextRec.queuedBackgroundUpload;
+        delete nextRec.cloudUploadedThisSession;
 
-          const cloudMatch = (cloudFormsRef.current || []).find(cf =>
-            (cf.id && item.id && cf.id.toLowerCase() === item.id.toLowerCase()) ||
-            (cf.enquiryNo && item.enquiryNo && cf.enquiryNo.toLowerCase() === item.enquiryNo.toLowerCase())
-          );
-          const authoritativeBase =
-            cloudMatch &&
-            (cloudMatch.admissionStatus === "Admission Confirmed" || cloudMatch.admissionStatus === "Admission Cancelled") &&
-            item.admissionStatus !== cloudMatch.admissionStatus
-              ? {
-                  ...item,
-                  admissionStatus: cloudMatch.admissionStatus,
-                  amountPaid: Math.max(Number(item.amountPaid || 0), Number(cloudMatch.amountPaid || 0)),
-                  followUpDate: cloudMatch.followUpDate ?? item.followUpDate,
-                  followUpRemarks: cloudMatch.followUpRemarks || item.followUpRemarks,
-                  followUpLogs: (cloudMatch.followUpLogs?.length || 0) >= (item.followUpLogs?.length || 0) ? cloudMatch.followUpLogs : item.followUpLogs,
-                  updatedAt: cloudMatch.updatedAt || item.updatedAt
-                }
-              : item;
+        const cloudMatch = (cloudFormsRef.current || []).find(cf =>
+          (cf.id && item.id && cf.id.toLowerCase() === item.id.toLowerCase()) ||
+          (cf.enquiryNo && item.enquiryNo && cf.enquiryNo.toLowerCase() === item.enquiryNo.toLowerCase())
+        );
+        const authoritativeBase =
+          cloudMatch &&
+          (cloudMatch.admissionStatus === "Admission Confirmed" || cloudMatch.admissionStatus === "Admission Cancelled") &&
+          item.admissionStatus !== cloudMatch.admissionStatus
+            ? {
+                ...item,
+                admissionStatus: cloudMatch.admissionStatus,
+                amountPaid: Math.max(Number(item.amountPaid || 0), Number(cloudMatch.amountPaid || 0)),
+                followUpDate: cloudMatch.followUpDate ?? item.followUpDate,
+                followUpRemarks: cloudMatch.followUpRemarks || item.followUpRemarks,
+                followUpLogs: (cloudMatch.followUpLogs?.length || 0) >= (item.followUpLogs?.length || 0) ? cloudMatch.followUpLogs : item.followUpLogs,
+                updatedAt: cloudMatch.updatedAt || item.updatedAt
+              }
+            : item;
 
-          const updatedItem: CounsellingEnquiry = {
-            ...authoritativeBase,
-            audioRecording: nextRec,
-            updatedAtTimestamp: Date.now()
-          };
-          changedItems.push(updatedItem);
-          return updatedItem;
-        });
+        const updatedItem: CounsellingEnquiry = {
+          ...authoritativeBase,
+          audioRecording: nextRec,
+          updatedAtTimestamp: Date.now()
+        };
+        changedItems.push(updatedItem);
+        return updatedItem;
+      });
 
-        if (changed) {
-          counsellingEnquiriesRef.current = updatedList;
-          if (cloudFormsRef.current) {
-            const changedMap = new Map(changedItems.map((ci) => [(ci.id || "").toLowerCase(), ci]));
-            cloudFormsRef.current = cloudFormsRef.current.map((cf) => {
-              const hit = changedMap.get((cf.id || "").toLowerCase()) || changedMap.get((cf.enquiryNo || "").toLowerCase());
-              return hit ? { ...cf, audioRecording: hit.audioRecording, updatedAtTimestamp: hit.updatedAtTimestamp } : cf;
-            });
-          }
-          saveCounselling(updatedList);
-          changedItems.forEach((updatedItem) => {
-            if (isFirebaseConfigured()) {
-              const targetDocId = (updatedItem.enquiryNo || updatedItem.id || `ENQ-${Date.now()}`).trim();
-              saveDocument("counselling_forms", targetDocId, prepareEnquiryForFirestore(updatedItem)).catch(() => {});
-            }
-            const cleanServerItem: any = { ...updatedItem };
-            if (cleanServerItem.audioRecording) {
-              cleanServerItem.audioRecording = { ...cleanServerItem.audioRecording };
-              delete cleanServerItem.audioRecording.audioData;
-            }
-            fetch("/api/counselling", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(cleanServerItem)
-            }).catch(() => {});
+      if (changed) {
+        counsellingEnquiriesRef.current = updatedList;
+        if (cloudFormsRef.current) {
+          const changedMap = new Map(changedItems.map((ci) => [(ci.id || "").toLowerCase(), ci]));
+          cloudFormsRef.current = cloudFormsRef.current.map((cf) => {
+            const hit = changedMap.get((cf.id || "").toLowerCase()) || changedMap.get((cf.enquiryNo || "").toLowerCase());
+            return hit ? { ...cf, audioRecording: hit.audioRecording, updatedAtTimestamp: hit.updatedAtTimestamp } : cf;
           });
         }
-        return changed ? updatedList : current;
-      });
+        saveCounselling(updatedList);
+        setCounsellingEnquiries(updatedList);
+        changedItems.forEach((updatedItem) => {
+          if (isFirebaseConfigured()) {
+            const targetDocId = (updatedItem.enquiryNo || updatedItem.id || `ENQ-${Date.now()}`).trim();
+            saveDocument("counselling_forms", targetDocId, prepareEnquiryForFirestore(updatedItem)).catch(() => {});
+          }
+          const cleanServerItem: any = { ...updatedItem };
+          if (cleanServerItem.audioRecording) {
+            cleanServerItem.audioRecording = { ...cleanServerItem.audioRecording };
+            delete cleanServerItem.audioRecording.audioData;
+          }
+          fetch("/api/counselling", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(cleanServerItem)
+          }).catch(() => {});
+        });
+      }
     });
 
     return () => {
@@ -1111,6 +1108,24 @@ export default function App() {
   useEffect(() => {
     if (!isLoggedIn || isParentKioskMode) return;
     if (!counsellingEnquiries || counsellingEnquiries.length === 0) return;
+
+    const pendingSweepSig = counsellingEnquiries
+      .filter((item) => {
+        const rec: any = item?.audioRecording;
+        if (!rec) return false;
+        const hasExternalHttpUrl = typeof rec.driveFileUrl === "string" && /^https?:\/\//i.test(rec.driveFileUrl);
+        return !rec.cloudR2Synced && !hasExternalHttpUrl;
+      })
+      .map((item) => {
+        const rec: any = item.audioRecording!;
+        return (rec.fileName || rec.storageKey || item.enquiryNo || item.id || "").trim().toLowerCase();
+      })
+      .filter(Boolean)
+      .sort()
+      .join("|");
+
+    if (!pendingSweepSig || pendingSweepSig === lastRecoverySweepSigRef.current) return;
+    lastRecoverySweepSigRef.current = pendingSweepSig;
 
     const timer = setTimeout(async () => {
       if (recoverySweepRunningRef.current) return;
@@ -1222,34 +1237,33 @@ export default function App() {
         }
 
         if (alreadySyncedKeysToHeal.size > 0) {
-          setCounsellingEnquiries((current) => {
-            let changed = false;
-            const healedItems: CounsellingEnquiry[] = [];
-            const next = current.map((it) => {
-              const r: any = it?.audioRecording;
-              if (!r || r.cloudR2Synced) return it;
-              const fLower = (r.fileName || `${it.enquiryNo || it.id}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`).trim().toLowerCase();
-              if (!alreadySyncedKeysToHeal.has(fLower)) return it;
-              changed = true;
-              const healed: CounsellingEnquiry = {
-                ...it,
-                audioRecording: { ...r, cloudR2Synced: true }
-              };
-              healedItems.push(healed);
-              return healed;
-            });
-            if (changed) {
-              counsellingEnquiriesRef.current = next;
-              saveCounselling(next);
-              healedItems.forEach((h) => {
-                if (isFirebaseConfigured()) {
-                  const targetDocId = (h.enquiryNo || h.id || `ENQ-${Date.now()}`).trim();
-                  saveDocument("counselling_forms", targetDocId, prepareEnquiryForFirestore(h)).catch(() => {});
-                }
-              });
-            }
-            return changed ? next : current;
+          const current = counsellingEnquiriesRef.current || [];
+          let changed = false;
+          const healedItems: CounsellingEnquiry[] = [];
+          const next = current.map((it) => {
+            const r: any = it?.audioRecording;
+            if (!r || r.cloudR2Synced) return it;
+            const fLower = (r.fileName || `${it.enquiryNo || it.id}_Meeting_${new Date().toISOString().slice(0, 10)}.webm`).trim().toLowerCase();
+            if (!alreadySyncedKeysToHeal.has(fLower)) return it;
+            changed = true;
+            const healed: CounsellingEnquiry = {
+              ...it,
+              audioRecording: { ...r, cloudR2Synced: true }
+            };
+            healedItems.push(healed);
+            return healed;
           });
+          if (changed) {
+            counsellingEnquiriesRef.current = next;
+            saveCounselling(next);
+            setCounsellingEnquiries(next);
+            healedItems.forEach((h) => {
+              if (isFirebaseConfigured()) {
+                const targetDocId = (h.enquiryNo || h.id || `ENQ-${Date.now()}`).trim();
+                saveDocument("counselling_forms", targetDocId, prepareEnquiryForFirestore(h)).catch(() => {});
+              }
+            });
+          }
         }
       } catch {}
       finally {
@@ -1480,16 +1494,15 @@ export default function App() {
             }
             if (cloudFormsRef.current !== null) {
               const effectiveParents = cloudParentsRef.current ?? loadParentSelfEntries();
-              setCounsellingEnquiries((prev) => {
-                const unified = computeCloudAuthoritativeEnquiries(
-                  cloudFormsRef.current || [],
-                  effectiveParents,
-                  prev || [],
-                  deletedFormsLoadedRef.current && !meta?.fromCache
-                );
-                saveCounselling(unified);
-                return unified;
-              });
+              const unified = computeCloudAuthoritativeEnquiries(
+                cloudFormsRef.current || [],
+                effectiveParents,
+                counsellingEnquiriesRef.current || [],
+                deletedFormsLoadedRef.current && !meta?.fromCache
+              );
+              counsellingEnquiriesRef.current = unified;
+              saveCounselling(unified);
+              setCounsellingEnquiries(prev => (JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified));
             }
           }
         }, []),
@@ -1507,19 +1520,19 @@ export default function App() {
             )
           );
           cloudParentsRef.current = filteredParents;
-          setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(filteredParents) ? prev : filteredParents));
+          parentSelfEntriesRef.current = filteredParents;
           saveParentSelfEntries(filteredParents);
+          setParentSelfEntries(prev => (JSON.stringify(prev) === JSON.stringify(filteredParents) ? prev : filteredParents));
           if (cloudFormsRef.current !== null) {
-            setCounsellingEnquiries((prev) => {
-              const unified = computeCloudAuthoritativeEnquiries(
-                cloudFormsRef.current || [],
-                filteredParents,
-                prev || [],
-                deletedFormsLoadedRef.current && !meta?.fromCache
-              );
-              saveCounselling(unified);
-              return JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified;
-            });
+            const unified = computeCloudAuthoritativeEnquiries(
+              cloudFormsRef.current || [],
+              filteredParents,
+              counsellingEnquiriesRef.current || [],
+              deletedFormsLoadedRef.current && !meta?.fromCache
+            );
+            counsellingEnquiriesRef.current = unified;
+            saveCounselling(unified);
+            setCounsellingEnquiries(prev => (JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified));
           }
         }, []),
 
@@ -1537,8 +1550,9 @@ export default function App() {
           if (items.length === 0) {
             if (localStorage.getItem("sgs_wiping_database") === "true") {
               cloudFormsRef.current = [];
-              setCounsellingEnquiries([]);
+              counsellingEnquiriesRef.current = [];
               saveCounselling([]);
+              setCounsellingEnquiries([]);
             }
             return;
           }
@@ -1596,24 +1610,23 @@ export default function App() {
           const effectiveParents = cloudParentsRef.current ?? loadParentSelfEntries();
           const allowPush = deletedFormsLoadedRef.current && !meta?.fromCache;
 
-          setCounsellingEnquiries((prev) => {
-            const unified = computeCloudAuthoritativeEnquiries(
-              nonDeletedItems,
-              effectiveParents,
-              prev || [],
-              allowPush
-            );
-            saveCounselling(unified);
+          const unified = computeCloudAuthoritativeEnquiries(
+            nonDeletedItems,
+            effectiveParents,
+            counsellingEnquiriesRef.current || [],
+            allowPush
+          );
+          counsellingEnquiriesRef.current = unified;
+          saveCounselling(unified);
 
-            if (!meta?.fromCache) {
-              fetch("/api/counselling", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(unified)
-              }).catch(() => {});
-            }
-            return JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified;
-          });
+          if (!meta?.fromCache) {
+            fetch("/api/counselling", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(unified)
+            }).catch(() => {});
+          }
+          setCounsellingEnquiries(prev => (JSON.stringify(prev) === JSON.stringify(unified) ? prev : unified));
 
           if (!meta?.fromCache) {
             cloudSyncVerifiedRef.current = true;
