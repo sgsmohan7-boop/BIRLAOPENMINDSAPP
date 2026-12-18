@@ -1084,6 +1084,20 @@ export const setAllowCounsellorMultiDelete = (enabled: boolean): void => {
   }
 };
 
+export const getAllowCounsellorSingleDelete = (): boolean => {
+  if (typeof window !== "undefined") {
+    const val = localStorage.getItem("sgs_allow_counsellor_single_delete");
+    if (val !== null) return val === "true";
+  }
+  return false; // Default disabled for Counsellors until Admin/Management enables it
+};
+
+export const setAllowCounsellorSingleDelete = (enabled: boolean): void => {
+  if (typeof window !== "undefined") {
+    localStorage.setItem("sgs_allow_counsellor_single_delete", String(enabled));
+  }
+};
+
 const DELETED_IT_STAFF_ACCOUNTS_KEY = "sgs_deleted_it_staff_accounts";
 
 export function getDeletedITStaffAccountIds(): string[] {

@@ -170,7 +170,7 @@ test("Firestore sync & token allocation avoid redundant full-collection scans", 
   const cpSrc = readRel("src/components/CounsellingPortal.tsx");
   assert(!appSrc.includes("handleVisibilityRefresh"), "App.tsx must not run automatic full-collection getDocsFromServer on tab visibility changes");
   assert(appSrc.includes('syncDocument<{ lastWipedAt?: number }>("system_metadata", "status"'), "App.tsx must subscribe to system_metadata/status via syncDocument, not full collection");
-  assert(cpSrc.includes('syncDocument<{ allowCounsellorMultiDelete?: boolean }>(\n        "system_metadata",\n        "counselling_settings"'), "CounsellingPortal must subscribe to system_metadata/counselling_settings via syncDocument, not full collection");
+  assert(cpSrc.includes('syncDocument<{ allowCounsellorMultiDelete?: boolean; allowCounsellorSingleDelete?: boolean }>(\n        "system_metadata",\n        "counselling_settings"'), "CounsellingPortal must subscribe to system_metadata/counselling_settings via syncDocument, not full collection");
   assert(fbSrc.includes("tryAtomicAllocate(false)"), "getNextDailyTokenNo must check daily_token_* counter doc first via 1-read transaction before scanning entries");
 });
 

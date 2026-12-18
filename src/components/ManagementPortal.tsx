@@ -64,6 +64,8 @@ import {
   unrecordDeletedCounsellorAccountId, 
   getAllowCounsellorMultiDelete, 
   setAllowCounsellorMultiDelete,
+  getAllowCounsellorSingleDelete,
+  setAllowCounsellorSingleDelete,
   loadDismissedParentEntries,
   removeDismissedParentEntryFromArchive,
   getDeletedEnquiryIds
@@ -157,18 +159,23 @@ export default function ManagementPortal({
   });
 
   const [allowCounsellorMultiDelete, setAllowCounsellorMultiDeleteState] = useState<boolean>(() => getAllowCounsellorMultiDelete());
+  const [allowCounsellorSingleDelete, setAllowCounsellorSingleDeleteState] = useState<boolean>(() => getAllowCounsellorSingleDelete());
 
   useEffect(() => {
     if (!isFirebaseConfigured()) return;
     let unsub: (() => void) | undefined;
     try {
-      unsub = syncDocument<{ allowCounsellorMultiDelete?: boolean }>(
+      unsub = syncDocument<{ allowCounsellorMultiDelete?: boolean; allowCounsellorSingleDelete?: boolean }>(
         "system_metadata",
         "counselling_settings",
         (settingsDoc) => {
           if (settingsDoc && typeof settingsDoc.allowCounsellorMultiDelete === "boolean") {
             setAllowCounsellorMultiDeleteState(settingsDoc.allowCounsellorMultiDelete);
             setAllowCounsellorMultiDelete(settingsDoc.allowCounsellorMultiDelete);
+          }
+          if (settingsDoc && typeof settingsDoc.allowCounsellorSingleDelete === "boolean") {
+            setAllowCounsellorSingleDeleteState(settingsDoc.allowCounsellorSingleDelete);
+            setAllowCounsellorSingleDelete(settingsDoc.allowCounsellorSingleDelete);
           }
         }
       );
@@ -2769,7 +2776,7 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
           </div>
 
           {/* SUPER ADMIN ACCESS CONTROL: COUNSELLOR MULTI-DELETE PERMISSION */}
-          <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-2xl shadow-md border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-2xl shadow-md border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="px-2.5 py-0.5 rounded-full bg-orange-500/30 text-orange-300 text-[10px] font-black uppercase tracking-wider border border-orange-500/40">
@@ -2777,42 +2784,82 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                 </span>
               </div>
               <h3 className="text-base font-bold flex items-center gap-2 text-white">
-                <ShieldCheck className={allowCounsellorMultiDelete ? "text-emerald-400" : "text-slate-400"} size={20} />
-                <span>Counsellors Department Multi-Selection Delete Access</span>
+                <ShieldCheck className={(allowCounsellorMultiDelete || allowCounsellorSingleDelete) ? "text-emerald-400" : "text-slate-400"} size={20} />
+                <span>Counsellors Department Lead Delete Access (Single &amp; Multi-Select)</span>
               </h3>
               <p className="text-xs text-slate-300 max-w-xl leading-relaxed">
-                Enable or disable multi-checkbox select and bulk deletion capability for Admissions Counsellor department staff. When enabled, counsellors can select multiple enquiry records and delete them in bulk.
+                Independently enable or disable Single Lead deletion and Multi-Selection bulk deletion capability for Admissions Counsellor department staff. Both remain locked unless explicitly enabled.
               </p>
             </div>
 
-            <div className="flex items-center gap-3 bg-white/10 p-3 rounded-xl backdrop-blur-sm border border-white/10 shrink-0">
-              <span className="text-xs font-bold font-mono">
-                {allowCounsellorMultiDelete ? "🔓 ENABLED FOR COUNSELLORS" : "🔒 DISABLED FOR COUNSELLORS"}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !allowCounsellorMultiDelete;
-                  setAllowCounsellorMultiDeleteState(next);
-                  setAllowCounsellorMultiDelete(next);
-                  if (isFirebaseConfigured()) {
-                    saveDocument("system_metadata", "counselling_settings", {
-                      id: "counselling_settings",
-                      allowCounsellorMultiDelete: next,
-                      updatedAt: Date.now()
-                    }).catch(() => {});
-                  }
-                }}
-                className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                  allowCounsellorMultiDelete ? "bg-emerald-500" : "bg-slate-600"
-                }`}
-              >
-                <span
-                  className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                    allowCounsellorMultiDelete ? "translate-x-5" : "translate-x-0"
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+              <div className="flex items-center justify-between gap-3 bg-white/10 p-3 rounded-xl backdrop-blur-sm border border-white/10">
+                <div className="text-left">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-300 block font-bold">Single Lead Delete</span>
+                  <span className="text-xs font-bold font-mono">
+                    {allowCounsellorSingleDelete ? "🔓 ENABLED" : "🔒 DISABLED"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !allowCounsellorSingleDelete;
+                    setAllowCounsellorSingleDeleteState(next);
+                    setAllowCounsellorSingleDelete(next);
+                    if (isFirebaseConfigured()) {
+                      saveDocument("system_metadata", "counselling_settings", {
+                        id: "counselling_settings",
+                        allowCounsellorMultiDelete,
+                        allowCounsellorSingleDelete: next,
+                        updatedAt: Date.now()
+                      }).catch(() => {});
+                    }
+                  }}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    allowCounsellorSingleDelete ? "bg-emerald-500" : "bg-slate-600"
                   }`}
-                />
-              </button>
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      allowCounsellorSingleDelete ? "translate-x-5" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 bg-white/10 p-3 rounded-xl backdrop-blur-sm border border-white/10">
+                <div className="text-left">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-300 block font-bold">Multi-Select Delete</span>
+                  <span className="text-xs font-bold font-mono">
+                    {allowCounsellorMultiDelete ? "🔓 ENABLED" : "🔒 DISABLED"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !allowCounsellorMultiDelete;
+                    setAllowCounsellorMultiDeleteState(next);
+                    setAllowCounsellorMultiDelete(next);
+                    if (isFirebaseConfigured()) {
+                      saveDocument("system_metadata", "counselling_settings", {
+                        id: "counselling_settings",
+                        allowCounsellorMultiDelete: next,
+                        allowCounsellorSingleDelete,
+                        updatedAt: Date.now()
+                      }).catch(() => {});
+                    }
+                  }}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    allowCounsellorMultiDelete ? "bg-emerald-500" : "bg-slate-600"
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      allowCounsellorMultiDelete ? "translate-x-5" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
           </div>
 

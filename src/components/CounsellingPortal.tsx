@@ -109,6 +109,8 @@ import {
   unrecordDeletedCounsellorAccountId,
   getAllowCounsellorMultiDelete, 
   setAllowCounsellorMultiDelete, 
+  getAllowCounsellorSingleDelete,
+  setAllowCounsellorSingleDelete,
   loadParentSelfEntries, 
   saveParentSelfEntries,
   getDismissedParentEntryIds,
@@ -500,11 +502,13 @@ export default function CounsellingPortal({
   // Multi-selection & Super Admin Access Control States
   const [selectedEnquiryIds, setSelectedEnquiryIds] = useState<string[]>([]);
   const [allowCounsellorMultiDelete, setAllowCounsellorMultiDeleteState] = useState<boolean>(() => getAllowCounsellorMultiDelete());
+  const [allowCounsellorSingleDelete, setAllowCounsellorSingleDeleteState] = useState<boolean>(() => getAllowCounsellorSingleDelete());
   const [isBulkDeleteModalOpen, setIsBulkDeleteModalOpen] = useState<boolean>(false);
   const [deletedEnquiryVersion, setDeletedEnquiryVersion] = useState<number>(0);
 
-  // Derived Multi-Delete Access Permission
+  // Derived Delete Access Permissions
   const canUseMultiDelete = userRole !== "Counsellor" || allowCounsellorMultiDelete;
+  const canUseSingleDelete = userRole !== "Counsellor" || allowCounsellorSingleDelete;
 
   React.useEffect(() => {
     const handleDeletedUpdate = () => setDeletedEnquiryVersion(v => v + 1);
@@ -518,18 +522,22 @@ export default function CounsellingPortal({
     };
   }, []);
 
-  // Sync Super Admin "Counsellor Multi-Delete" permission across all Counsellor & Admin portals in real time (single doc only)
+  // Sync Super Admin "Counsellor Multi-Delete" & "Counsellor Single Delete" permissions across all portals in real time
   React.useEffect(() => {
     if (!isFirebaseConfigured()) return;
     let unsub: (() => void) | undefined;
     try {
-      unsub = syncDocument<{ allowCounsellorMultiDelete?: boolean }>(
+      unsub = syncDocument<{ allowCounsellorMultiDelete?: boolean; allowCounsellorSingleDelete?: boolean }>(
         "system_metadata",
         "counselling_settings",
         (settingsDoc) => {
           if (settingsDoc && typeof settingsDoc.allowCounsellorMultiDelete === "boolean") {
             setAllowCounsellorMultiDeleteState(settingsDoc.allowCounsellorMultiDelete);
             setAllowCounsellorMultiDelete(settingsDoc.allowCounsellorMultiDelete);
+          }
+          if (settingsDoc && typeof settingsDoc.allowCounsellorSingleDelete === "boolean") {
+            setAllowCounsellorSingleDeleteState(settingsDoc.allowCounsellorSingleDelete);
+            setAllowCounsellorSingleDelete(settingsDoc.allowCounsellorSingleDelete);
           }
         }
       );
@@ -545,9 +553,14 @@ export default function CounsellingPortal({
     if (!canUseMultiDelete) {
       setSelectedEnquiryIds([]);
       setIsBulkDeleteModalOpen(false);
-      setEnquiryToDelete(null);
     }
   }, [canUseMultiDelete]);
+
+  React.useEffect(() => {
+    if (!canUseSingleDelete) {
+      setEnquiryToDelete(null);
+    }
+  }, [canUseSingleDelete]);
 
   const handleToggleCounsellorMultiDelete = () => {
     if (userRole === "Counsellor") return;
@@ -558,13 +571,35 @@ export default function CounsellingPortal({
       saveDocument("system_metadata", "counselling_settings", {
         id: "counselling_settings",
         allowCounsellorMultiDelete: next,
+        allowCounsellorSingleDelete,
         updatedAt: Date.now()
       }).catch(() => {});
     }
     setDeleteToast(
       next
-        ? "🔓 Counsellor Delete ENABLED across all Counsellor Desks."
-        : "🔒 Counsellor Delete DISABLED — Counsellors can no longer delete leads."
+        ? "🔓 Counsellor Multi-Delete ENABLED across all Counsellor Desks."
+        : "🔒 Counsellor Multi-Delete DISABLED — Counsellors cannot bulk-delete leads."
+    );
+    setTimeout(() => setDeleteToast(null), 3500);
+  };
+
+  const handleToggleCounsellorSingleDelete = () => {
+    if (userRole === "Counsellor") return;
+    const next = !allowCounsellorSingleDelete;
+    setAllowCounsellorSingleDeleteState(next);
+    setAllowCounsellorSingleDelete(next);
+    if (isFirebaseConfigured()) {
+      saveDocument("system_metadata", "counselling_settings", {
+        id: "counselling_settings",
+        allowCounsellorMultiDelete,
+        allowCounsellorSingleDelete: next,
+        updatedAt: Date.now()
+      }).catch(() => {});
+    }
+    setDeleteToast(
+      next
+        ? "🔓 Counsellor Single Lead Delete ENABLED across all Counsellor Desks."
+        : "🔒 Counsellor Single Lead Delete DISABLED — Counsellors cannot delete single leads."
     );
     setTimeout(() => setDeleteToast(null), 3500);
   };
@@ -3234,9 +3269,9 @@ export default function CounsellingPortal({
 
   const handleConfirmDeleteEnquiry = async () => {
     if (!enquiryToDelete) return;
-    if (userRole === "Counsellor" && !allowCounsellorMultiDelete) {
+    if (userRole === "Counsellor" && !allowCounsellorSingleDelete) {
       setEnquiryToDelete(null);
-      setDeleteToast("🔒 Delete permission is currently disabled by Admin.");
+      setDeleteToast("🔒 Single Lead Delete is currently disabled by Admin.");
       setTimeout(() => setDeleteToast(null), 3500);
       return;
     }
@@ -8382,6 +8417,14 @@ Warm regards,
                     </button>
                   )}
                   <div className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border flex items-center gap-1.5 ${
+                    allowCounsellorSingleDelete
+                      ? "bg-[#ECFDF5] dark:bg-emerald-950/60 text-[#065F46] dark:text-emerald-300 border-[#6EE7B7] dark:border-emerald-800"
+                      : "bg-[#FFF3E3] dark:bg-slate-800 text-[#5C2B10] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
+                  }`}>
+                    <ShieldCheck size={14} className={allowCounsellorSingleDelete ? "text-[#059669]" : "text-[#9A3412]"} />
+                    <span>Single Delete: {allowCounsellorSingleDelete ? "ENABLED" : "DISABLED BY ADMIN"}</span>
+                  </div>
+                  <div className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border flex items-center gap-1.5 ${
                     allowCounsellorMultiDelete
                       ? "bg-[#ECFDF5] dark:bg-emerald-950/60 text-[#065F46] dark:text-emerald-300 border-[#6EE7B7] dark:border-emerald-800"
                       : "bg-[#FFF3E3] dark:bg-slate-800 text-[#5C2B10] dark:text-slate-300 border-[#F3C89B] dark:border-slate-700"
@@ -8515,21 +8558,36 @@ Warm regards,
                 <option value="PENDING">🕒 Pending Mgmt Audit</option>
               </select>
 
-              {/* Super Admin Quick Access Control Toggle for Counsellor Multi-Delete */}
+              {/* Super Admin Quick Access Control Toggles for Counsellor Single & Multi-Delete */}
               {userRole !== "Counsellor" && (
-                <button
-                  type="button"
-                  onClick={handleToggleCounsellorMultiDelete}
-                  className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-all border flex items-center gap-1.5 shrink-0 cursor-pointer ${
-                    allowCounsellorMultiDelete
-                      ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100"
-                      : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-400 border-[#E5B88B] dark:border-slate-700 hover:bg-[#FFE8CC]"
-                  }`}
-                  title="Super Admin Control: Enable or Disable Multi-Selection Delete capability for Counsellors Department"
-                >
-                  <ShieldCheck size={14} className={allowCounsellorMultiDelete ? "text-emerald-500" : "text-[#9A3412]"} />
-                  <span>Counsellor Multi-Delete: {allowCounsellorMultiDelete ? "ENABLED" : "DISABLED"}</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleToggleCounsellorMultiDelete}
+                    className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-all border flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                      allowCounsellorMultiDelete
+                        ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100"
+                        : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-400 border-[#E5B88B] dark:border-slate-700 hover:bg-[#FFE8CC]"
+                    }`}
+                    title="Super Admin Control: Enable or Disable Multi-Selection Delete capability for Counsellors Department"
+                  >
+                    <ShieldCheck size={14} className={allowCounsellorMultiDelete ? "text-emerald-500" : "text-[#9A3412]"} />
+                    <span>Counsellor Multi-Delete: {allowCounsellorMultiDelete ? "ENABLED" : "DISABLED"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleCounsellorSingleDelete}
+                    className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-all border flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                      allowCounsellorSingleDelete
+                        ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100"
+                        : "bg-[#FFF6EC] dark:bg-slate-800 text-[#4A1C07] dark:text-slate-400 border-[#E5B88B] dark:border-slate-700 hover:bg-[#FFE8CC]"
+                    }`}
+                    title="Super Admin Control: Enable or Disable Single Lead Delete icon for Counsellors Department"
+                  >
+                    <ShieldCheck size={14} className={allowCounsellorSingleDelete ? "text-emerald-500" : "text-[#9A3412]"} />
+                    <span>Counsellor Single Delete: {allowCounsellorSingleDelete ? "ENABLED" : "DISABLED"}</span>
+                  </button>
+                </div>
               )}
             </div>
           </div>
@@ -9017,7 +9075,7 @@ Warm regards,
                             >
                               <Edit3 size={15} />
                             </button>
-                            {canUseMultiDelete && (
+                            {canUseSingleDelete && (
                               <button
                                 type="button"
                                 onClick={() => setEnquiryToDelete(enquiry)}
@@ -9162,9 +9220,9 @@ Warm regards,
             </div>
           </div>
 
-          {/* Super Admin Control: Counsellor Department Multi-Selection Delete Access */}
+          {/* Super Admin Control: Counsellor Department Single & Multi-Selection Delete Access */}
           {userRole !== "Counsellor" && (
-            <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-2xl shadow-md border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-2xl shadow-md border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div className="space-y-1">
                 <div className="flex items-center gap-2">
                   <span className="px-2.5 py-0.5 rounded-full bg-orange-500/30 text-orange-300 text-[10px] font-black uppercase tracking-wider border border-orange-500/40">
@@ -9172,31 +9230,58 @@ Warm regards,
                   </span>
                 </div>
                 <h3 className="text-base font-bold flex items-center gap-2 text-white">
-                  <ShieldCheck className={allowCounsellorMultiDelete ? "text-emerald-400" : "text-slate-400"} size={20} />
-                  <span>Counsellors Department Multi-Selection Delete Access</span>
+                  <ShieldCheck className={(allowCounsellorMultiDelete || allowCounsellorSingleDelete) ? "text-emerald-400" : "text-slate-400"} size={20} />
+                  <span>Counsellors Department Lead Delete Access (Single &amp; Multi-Select)</span>
                 </h3>
                 <p className="text-xs text-slate-300 max-w-xl leading-relaxed">
-                  Enable or disable multi-checkbox select and bulk deletion capability for Admissions Counsellor department staff. When enabled, counsellors can select multiple enquiry records and delete them in bulk.
+                  Independently enable or disable Single Lead deletion and Multi-Selection bulk deletion for Admissions Counsellor department staff. Both remain locked unless explicitly enabled.
                 </p>
               </div>
 
-              <div className="flex items-center gap-3 bg-white/10 p-3 rounded-xl backdrop-blur-sm border border-white/10 shrink-0">
-                <span className="text-xs font-bold font-mono">
-                  {allowCounsellorMultiDelete ? "🔓 ENABLED FOR COUNSELLORS" : "🔒 DISABLED FOR COUNSELLORS"}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleToggleCounsellorMultiDelete}
-                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    allowCounsellorMultiDelete ? "bg-emerald-500" : "bg-slate-600"
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                      allowCounsellorMultiDelete ? "translate-x-5" : "translate-x-0"
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+                <div className="flex items-center justify-between gap-3 bg-white/10 p-3 rounded-xl backdrop-blur-sm border border-white/10">
+                  <div className="text-left">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-300 block font-bold">Single Lead Delete</span>
+                    <span className="text-xs font-bold font-mono">
+                      {allowCounsellorSingleDelete ? "🔓 ENABLED" : "🔒 DISABLED"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleCounsellorSingleDelete}
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      allowCounsellorSingleDelete ? "bg-emerald-500" : "bg-slate-600"
                     }`}
-                  />
-                </button>
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        allowCounsellorSingleDelete ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 bg-white/10 p-3 rounded-xl backdrop-blur-sm border border-white/10">
+                  <div className="text-left">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-300 block font-bold">Multi-Select Delete</span>
+                    <span className="text-xs font-bold font-mono">
+                      {allowCounsellorMultiDelete ? "🔓 ENABLED" : "🔒 DISABLED"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleCounsellorMultiDelete}
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      allowCounsellorMultiDelete ? "bg-emerald-500" : "bg-slate-600"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        allowCounsellorMultiDelete ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
             </div>
           )}
