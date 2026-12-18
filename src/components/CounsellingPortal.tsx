@@ -541,7 +541,16 @@ export default function CounsellingPortal({
     };
   }, []);
 
+  React.useEffect(() => {
+    if (!canUseMultiDelete) {
+      setSelectedEnquiryIds([]);
+      setIsBulkDeleteModalOpen(false);
+      setEnquiryToDelete(null);
+    }
+  }, [canUseMultiDelete]);
+
   const handleToggleCounsellorMultiDelete = () => {
+    if (userRole === "Counsellor") return;
     const next = !allowCounsellorMultiDelete;
     setAllowCounsellorMultiDeleteState(next);
     setAllowCounsellorMultiDelete(next);
@@ -552,6 +561,12 @@ export default function CounsellingPortal({
         updatedAt: Date.now()
       }).catch(() => {});
     }
+    setDeleteToast(
+      next
+        ? "🔓 Counsellor Delete ENABLED across all Counsellor Desks."
+        : "🔒 Counsellor Delete DISABLED — Counsellors can no longer delete leads."
+    );
+    setTimeout(() => setDeleteToast(null), 3500);
   };
 
   const filterNonDeletedParentEntries = React.useCallback((entries: ParentSelfEntry[]): ParentSelfEntry[] => {
@@ -3219,6 +3234,12 @@ export default function CounsellingPortal({
 
   const handleConfirmDeleteEnquiry = async () => {
     if (!enquiryToDelete) return;
+    if (userRole === "Counsellor" && !allowCounsellorMultiDelete) {
+      setEnquiryToDelete(null);
+      setDeleteToast("🔒 Delete permission is currently disabled by Admin.");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
     const target = enquiryToDelete;
     setEnquiryToDelete(null);
 
@@ -4418,6 +4439,13 @@ export default function CounsellingPortal({
 
   const handleConfirmBulkDelete = async () => {
     if (selectedEnquiryIds.length === 0) return;
+    if (userRole === "Counsellor" && !allowCounsellorMultiDelete) {
+      setSelectedEnquiryIds([]);
+      setIsBulkDeleteModalOpen(false);
+      setDeleteToast("🔒 Delete permission is currently disabled by Admin.");
+      setTimeout(() => setDeleteToast(null), 3500);
+      return;
+    }
     const idsToDelete = [...selectedEnquiryIds];
     const idSet = new Set(idsToDelete);
     const targets = safeEnquiries.filter((e) => idSet.has(e.id));
@@ -8989,14 +9017,16 @@ Warm regards,
                             >
                               <Edit3 size={15} />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setEnquiryToDelete(enquiry)}
-                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-                              title="Delete Enquiry"
-                            >
-                              <Trash2 size={15} />
-                            </button>
+                            {canUseMultiDelete && (
+                              <button
+                                type="button"
+                                onClick={() => setEnquiryToDelete(enquiry)}
+                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                                title="Delete Enquiry"
+                              >
+                                <Trash2 size={15} />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

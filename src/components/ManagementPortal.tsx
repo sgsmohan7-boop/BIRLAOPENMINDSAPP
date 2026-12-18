@@ -71,7 +71,7 @@ import {
 import { normalizeCounsellorIdentity, cleanAndNormalizeCounsellorAccounts } from "../utils/counsellorNormalizer";
 import ManagementAudioDesk from "./ManagementAudioDesk";
 import ManagementAdmissionDesk from "./ManagementAdmissionDesk";
-import { isFirebaseConfigured, saveDocument, deleteDocument, syncCollection } from "../utils/firebase";
+import { isFirebaseConfigured, saveDocument, deleteDocument, syncCollection, syncDocument } from "../utils/firebase";
 import { DismissedLeadsModal } from "./DismissedLeadsModal";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -157,6 +157,28 @@ export default function ManagementPortal({
   });
 
   const [allowCounsellorMultiDelete, setAllowCounsellorMultiDeleteState] = useState<boolean>(() => getAllowCounsellorMultiDelete());
+
+  useEffect(() => {
+    if (!isFirebaseConfigured()) return;
+    let unsub: (() => void) | undefined;
+    try {
+      unsub = syncDocument<{ allowCounsellorMultiDelete?: boolean }>(
+        "system_metadata",
+        "counselling_settings",
+        (settingsDoc) => {
+          if (settingsDoc && typeof settingsDoc.allowCounsellorMultiDelete === "boolean") {
+            setAllowCounsellorMultiDeleteState(settingsDoc.allowCounsellorMultiDelete);
+            setAllowCounsellorMultiDelete(settingsDoc.allowCounsellorMultiDelete);
+          }
+        }
+      );
+    } catch {
+      // keep local value cleanly
+    }
+    return () => {
+      if (unsub) unsub();
+    };
+  }, []);
 
 
   useEffect(() => {
@@ -2773,6 +2795,13 @@ CONFIDENTIAL - FOR BOARD OF DIRECTORS & PRINCIPAL REVIEW ONLY
                   const next = !allowCounsellorMultiDelete;
                   setAllowCounsellorMultiDeleteState(next);
                   setAllowCounsellorMultiDelete(next);
+                  if (isFirebaseConfigured()) {
+                    saveDocument("system_metadata", "counselling_settings", {
+                      id: "counselling_settings",
+                      allowCounsellorMultiDelete: next,
+                      updatedAt: Date.now()
+                    }).catch(() => {});
+                  }
                 }}
                 className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
                   allowCounsellorMultiDelete ? "bg-emerald-500" : "bg-slate-600"
