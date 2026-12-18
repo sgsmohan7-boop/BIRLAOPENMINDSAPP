@@ -19,6 +19,7 @@ import {
   GraduationCap,
   Sparkles,
   Users,
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
   ChevronUp,
@@ -483,6 +484,8 @@ export default function CounsellingPortal({
   const [filterAcademicYear, setFilterAcademicYear] = useState<string>("ALL");
   const [adminFilterCounsellor, setAdminFilterCounsellor] = useState<string>("ALL");
   const [enquirySerialSortOrder, setEnquirySerialSortOrder] = useState<"desc" | "asc">("desc");
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<number | "ALL">(100);
   const [selectedEnquiry, setSelectedEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [inspectingEnquiry, setInspectingEnquiry] = useState<CounsellingEnquiry | null>(null);
   const [actionTakenDraft, setActionTakenDraft] = useState<string>("");
@@ -4343,6 +4346,35 @@ export default function CounsellingPortal({
     }).sort((a, b) => compareEnquiriesBySerial(a, b, enquirySerialSortOrder));
   }, [counsellorScopeEnquiries, searchQuery, filterStatus, filterChannel, filterClass, filterAcademicYear, filterAuditStatus, filterDate, enquirySerialSortOrder]);
 
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, filterStatus, filterChannel, filterClass, filterAcademicYear, filterAuditStatus, filterDate, adminFilterCounsellor, enquirySerialSortOrder, pageSize]);
+
+  const totalFilteredCount = filteredEnquiries.length;
+  const effectivePageSize = pageSize === "ALL" ? Math.max(1, totalFilteredCount) : pageSize;
+  const totalPages = Math.max(1, Math.ceil(totalFilteredCount / effectivePageSize));
+  const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
+  const pageStartIndex = pageSize === "ALL" ? 0 : (safeCurrentPage - 1) * effectivePageSize;
+
+  const paginatedEnquiries = useMemo(() => {
+    if (pageSize === "ALL") return filteredEnquiries;
+    return filteredEnquiries.slice(pageStartIndex, pageStartIndex + effectivePageSize);
+  }, [filteredEnquiries, pageSize, pageStartIndex, effectivePageSize]);
+
+  const paginationPageNumbers = useMemo(() => {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const pages: (number | "ellipsis")[] = [1];
+    const start = Math.max(2, safeCurrentPage - 1);
+    const end = Math.min(totalPages - 1, safeCurrentPage + 1);
+    if (start > 2) pages.push("ellipsis");
+    for (let p = start; p <= end; p++) pages.push(p);
+    if (end < totalPages - 1) pages.push("ellipsis");
+    pages.push(totalPages);
+    return pages;
+  }, [totalPages, safeCurrentPage]);
+
   // Statistics for active scope (100% mutually exclusive buckets summing to total)
   const stats = useMemo(() => {
     const total = counsellorScopeEnquiries.length;
@@ -4373,13 +4405,14 @@ export default function CounsellingPortal({
   };
 
   const handleSelectAllEnquiries = () => {
-    if (filteredEnquiries.length === 0) return;
-    const allIds = filteredEnquiries.map(e => e.id);
-    const isAllSelected = allIds.length > 0 && allIds.every(id => selectedEnquiryIds.includes(id));
-    if (isAllSelected) {
-      setSelectedEnquiryIds([]);
+    if (paginatedEnquiries.length === 0) return;
+    const pageIds = paginatedEnquiries.map(e => e.id);
+    const isPageAllSelected = pageIds.every(id => selectedEnquiryIds.includes(id));
+    if (isPageAllSelected) {
+      const pageIdSet = new Set(pageIds);
+      setSelectedEnquiryIds(prev => prev.filter(id => !pageIdSet.has(id)));
     } else {
-      setSelectedEnquiryIds(allIds);
+      setSelectedEnquiryIds(prev => Array.from(new Set([...prev, ...pageIds])));
     }
   };
 
@@ -8546,10 +8579,10 @@ Warm regards,
                       <div className="flex items-center justify-center gap-1.5">
                         <input
                           type="checkbox"
-                          checked={filteredEnquiries.length > 0 && filteredEnquiries.every(e => selectedEnquiryIds.includes(e.id))}
+                          checked={paginatedEnquiries.length > 0 && paginatedEnquiries.every(e => selectedEnquiryIds.includes(e.id))}
                           onChange={handleSelectAllEnquiries}
                           className="w-4 h-4 rounded border-[#D99B66] text-[#C2410C] focus:ring-[#C2410C] cursor-pointer"
-                          title="Select / Deselect All Enquiries"
+                          title="Select / Deselect All Enquiries on This Page"
                         />
                         <span>S.No</span>
                       </div>
@@ -8631,12 +8664,12 @@ Warm regards,
                     </td>
                   </tr>
                 ) : (
-                  filteredEnquiries.map((enquiry, idx) => {
+                  paginatedEnquiries.map((enquiry, idx) => {
                     const statusConf = STATUS_CONFIG[enquiry.admissionStatus] || STATUS_CONFIG["Interested"];
                     const isSelected = selectedEnquiryIds.includes(enquiry.id);
 
                     return (
-                      <tr key={`enquiry-row-${enquiry.id || enquiry.enquiryNo || idx}-${idx}`} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${isSelected ? "bg-orange-50/80 dark:bg-orange-950/30" : ""}`}>
+                      <tr key={`enquiry-row-${enquiry.id || enquiry.enquiryNo || idx}-${pageStartIndex + idx}`} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${isSelected ? "bg-orange-50/80 dark:bg-orange-950/30" : ""}`}>
                         {/* Serial Number & Multi-Select Checkbox */}
                         <td className="px-3 py-3.5 align-top text-center">
                           <div className="flex items-center justify-center gap-2">
@@ -8649,7 +8682,7 @@ Warm regards,
                               />
                             )}
                             <span className="font-mono text-xs font-bold text-slate-500 dark:text-slate-400">
-                              #{idx + 1}
+                              #{pageStartIndex + idx + 1}
                             </span>
                           </div>
                         </td>
@@ -8973,6 +9006,85 @@ Warm regards,
               </tbody>
             </table>
           </div>
+
+          {/* Pagination Footer */}
+          {filteredEnquiries.length > 0 && (
+            <div className="px-4 py-3 border-t border-[#FCEBD9] dark:border-slate-800 bg-[#FFF8F0] dark:bg-slate-900/50 flex flex-col sm:flex-row items-center justify-between gap-3">
+              <div className="flex items-center gap-3 flex-wrap justify-center sm:justify-start">
+                <span className="text-xs font-bold text-[#4A1C07] dark:text-slate-300 tabular-nums">
+                  Showing <strong className="font-black text-[#1C0D06] dark:text-white">{pageStartIndex + 1}–{Math.min(pageStartIndex + paginatedEnquiries.length, totalFilteredCount)}</strong> of <strong className="font-black text-[#C2410C] dark:text-orange-400">{totalFilteredCount}</strong> Enquiries
+                </span>
+
+                <div className="flex items-center gap-1 bg-white dark:bg-slate-800 border border-[#E5B88B] dark:border-slate-700 rounded-xl p-0.5">
+                  <span className="text-[11px] font-extrabold text-[#7F1D1D] dark:text-slate-400 px-2">
+                    Per Page:
+                  </span>
+                  {([50, 100, "ALL"] as const).map(opt => (
+                    <button
+                      key={String(opt)}
+                      type="button"
+                      onClick={() => {
+                        setPageSize(opt);
+                        setCurrentPage(1);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                        pageSize === opt
+                          ? "bg-[#C2410C] text-white shadow-2xs"
+                          : "text-[#4A1C07] dark:text-slate-300 hover:bg-[#FFF3E3] dark:hover:bg-slate-700"
+                      }`}
+                    >
+                      {opt === "ALL" ? "All" : opt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {pageSize !== "ALL" && totalPages > 1 && (
+                <div className="flex items-center gap-1.5 flex-wrap justify-center">
+                  <button
+                    type="button"
+                    disabled={safeCurrentPage <= 1}
+                    onClick={() => setCurrentPage(Math.max(1, safeCurrentPage - 1))}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold border border-[#E5B88B] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#2B1004] dark:text-slate-200 hover:bg-[#FFE8CC] dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer transition-all"
+                  >
+                    <ChevronLeft size={14} />
+                    <span>Prev</span>
+                  </button>
+
+                  {paginationPageNumbers.map((item, i) =>
+                    item === "ellipsis" ? (
+                      <span key={`el-${i}`} className="px-1.5 text-xs font-bold text-[#9A3412] dark:text-slate-500">
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => setCurrentPage(item)}
+                        className={`min-w-[32px] px-2.5 py-1.5 rounded-xl text-xs font-black border transition-all cursor-pointer tabular-nums ${
+                          safeCurrentPage === item
+                            ? "bg-[#C2410C] text-white border-[#9A3412] shadow-xs"
+                            : "bg-white dark:bg-slate-800 text-[#2B1004] dark:text-slate-300 border-[#E5B88B] dark:border-slate-700 hover:bg-[#FFE8CC] dark:hover:bg-slate-700"
+                        }`}
+                      >
+                        {item}
+                      </button>
+                    )
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={safeCurrentPage >= totalPages}
+                    onClick={() => setCurrentPage(Math.min(totalPages, safeCurrentPage + 1))}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-extrabold border border-[#E5B88B] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#2B1004] dark:text-slate-200 hover:bg-[#FFE8CC] dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer transition-all"
+                  >
+                    <span>Next</span>
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
         </div>
       )}
